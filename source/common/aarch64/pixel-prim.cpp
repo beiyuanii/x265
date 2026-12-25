@@ -77,6 +77,25 @@ static inline void hadamard_4_h(const int16x8_t in_coefs[4], int16x8_t out_coefs
 // 8 way hadamard horizontal pass.
 static inline void hadamard_8_h(int16x8_t coefs[8], uint16x8_t out[4])
 {
+#if X265_DEPTH == 8
+    // Multiplying by [1, -1, ...] turns vpaddq into signed adjacent differences.
+    const int16x8_t signs = vreinterpretq_s16_u64(vdupq_n_u64(0xffff0001ffff0001ULL));
+
+    for (int i = 0; i < 4; ++i)
+    {
+        const int16x8_t a = coefs[2 * i];
+        const int16x8_t b = coefs[2 * i + 1];
+        const int16x8_t sum = vpaddq_s16(a, b);
+        const int16x8_t diff = vpaddq_s16(vmulq_s16(a, signs), vmulq_s16(b, signs));
+        const int16x8_t pair_sum = vpaddq_s16(sum, diff);
+        const int16x8_t pair_max = vpmaxq_s16(sum, diff);
+        const int16x8_t pair_min = vpminq_s16(sum, diff);
+        const int16x8_t pair_diff = vsubq_s16(pair_max, pair_min);
+        const int16x8_t abs_pair_sum = vabsq_s16(pair_sum);
+
+        out[i] = vreinterpretq_u16_s16(vpmaxq_s16(abs_pair_sum, pair_diff));
+    }
+#else
     int16x8_t s0, s1, s2, s3, d0, d1, d2, d3;
     int16x8_t temp[8];
 
@@ -97,6 +116,7 @@ static inline void hadamard_8_h(int16x8_t coefs[8], uint16x8_t out[4])
     out[1] = vmaxq_u16(vreinterpretq_u16_s16(temp[2]), vreinterpretq_u16_s16(temp[3]));
     out[2] = vmaxq_u16(vreinterpretq_u16_s16(temp[4]), vreinterpretq_u16_s16(temp[5]));
     out[3] = vmaxq_u16(vreinterpretq_u16_s16(temp[6]), vreinterpretq_u16_s16(temp[7]));
+#endif
 }
 
 #else // X265_DEPTH == 12
@@ -460,6 +480,33 @@ static inline int pixel_sa8d_16x16_neon(const uint16_t *pix1, intptr_t stride_pi
 }
 
 #else // !HIGH_BIT_DEPTH
+static inline uint16x8_t hadamard_4x4_pair_acc(const int16x8_t in[4])
+{
+    const int16x8_t sum01 = vpaddq_s16(in[0], in[1]);
+    const int16x8_t max01 = vpmaxq_s16(in[0], in[1]);
+    const int16x8_t min01 = vpminq_s16(in[0], in[1]);
+    const int16x8_t diff01 = vsubq_s16(max01, min01);
+    const uint16x8_t acc01 = vreinterpretq_u16_s16(vpmaxq_s16(vabsq_s16(sum01), diff01));
+
+    const int16x8_t sum23 = vpaddq_s16(in[2], in[3]);
+    const int16x8_t max23 = vpmaxq_s16(in[2], in[3]);
+    const int16x8_t min23 = vpminq_s16(in[2], in[3]);
+    const int16x8_t diff23 = vsubq_s16(max23, min23);
+    const uint16x8_t acc23 = vreinterpretq_u16_s16(vpmaxq_s16(vabsq_s16(sum23), diff23));
+
+    return vaddq_u16(acc01, acc23);
+}
+
+static inline __attribute__((always_inline)) uint16x8_t hadamard_4x4_quad_acc(const int16x8_t diff[8])
+{
+    int16x8_t temp[8];
+
+    hadamard_4_v(diff, temp);
+    hadamard_4_v(diff + 4, temp + 4);
+
+    return vaddq_u16(hadamard_4x4_pair_acc(temp), hadamard_4x4_pair_acc(temp + 4));
+}
+
 static inline int pixel_satd_4x4_neon(const uint8_t *pix1, intptr_t stride_pix1,
                                       const uint8_t *pix2, intptr_t stride_pix2)
 {
@@ -517,35 +564,25 @@ static inline int pixel_satd_8x8_neon(const uint8_t *pix1, intptr_t stride_pix1,
                                       const uint8_t *pix2, intptr_t stride_pix2)
 {
     int16x8_t diff[8];
-    uint16x8_t out[2];
 
     load_diff_u8x8x8(pix1, stride_pix1, pix2, stride_pix2, diff);
-    hadamard_4x4_quad(diff, out);
 
-    out[0] = vaddq_u16(out[0], out[1]);
-
-    return vaddlvq_u16(out[0]);
+    return vaddlvq_u16(hadamard_4x4_quad_acc(diff));
 }
 
 static inline int pixel_satd_8x16_neon(const uint8_t *pix1, intptr_t stride_pix1,
                                        const uint8_t *pix2, intptr_t stride_pix2)
 {
-    int16x8_t diff[16];
-    uint16x8_t out[4];
+    int16x8_t diff[8];
 
     load_diff_u8x8x8(pix1, stride_pix1, pix2, stride_pix2, diff);
+    uint16x8_t sum = hadamard_4x4_quad_acc(diff);
+
     load_diff_u8x8x8(pix1 + 8 * stride_pix1, stride_pix1,
-                     pix2 + 8 * stride_pix2, stride_pix2, diff + 8);
+                     pix2 + 8 * stride_pix2, stride_pix2, diff);
+    sum = vaddq_u16(sum, hadamard_4x4_quad_acc(diff));
 
-    hadamard_4x4_quad(diff, out);
-    hadamard_4x4_quad(diff + 8, out + 2);
-
-    uint16x8_t sum0 = vaddq_u16(out[0], out[1]);
-    uint16x8_t sum1 = vaddq_u16(out[2], out[3]);
-
-    sum0 = vaddq_u16(sum0, sum1);
-
-    return vaddlvq_u16(sum0);
+    return vaddlvq_u16(sum);
 }
 
 static inline int pixel_satd_16x4_neon(const uint8_t *pix1, intptr_t stride_pix1,
@@ -553,73 +590,48 @@ static inline int pixel_satd_16x4_neon(const uint8_t *pix1, intptr_t stride_pix1
 {
     int16x8_t diff[8];
 
-    load_diff_u8x8x4(pix1, stride_pix1, pix2, stride_pix2, diff);
-    load_diff_u8x8x4(pix1 + 8, stride_pix1, pix2 + 8, stride_pix2, diff + 4);
+    load_diff_u8x16x4(pix1, stride_pix1, pix2, stride_pix2, diff);
+    const uint16x8_t out = hadamard_4x4_quad_acc(diff);
 
-    uint16x8_t out[2];
-    hadamard_4x4_dual(diff, &out[0]);
-    hadamard_4x4_dual(diff + 4, &out[1]);
-
-    out[0] = vaddq_u16(out[0], out[1]);
-
-    return vaddlvq_u16(out[0]);
+    return vaddlvq_u16(out);
 }
 
 static inline int pixel_satd_16x8_neon(const uint8_t *pix1, intptr_t stride_pix1,
                                        const uint8_t *pix2, intptr_t stride_pix2)
 {
-    int16x8_t diff[16];
-    uint16x8_t out[4];
+    int16x8_t diff[8];
 
-    load_diff_u8x8x8(pix1, stride_pix1, pix2, stride_pix2, diff);
-    load_diff_u8x8x8(pix1 + 8, stride_pix1,  pix2 + 8, stride_pix2, diff + 8);
+    load_diff_u8x16x4(pix1, stride_pix1, pix2, stride_pix2, diff);
+    uint16x8_t sum = hadamard_4x4_quad_acc(diff);
 
-    hadamard_4x4_quad(diff, out);
-    hadamard_4x4_quad(diff + 8, out + 2);
+    load_diff_u8x16x4(pix1 + 4 * stride_pix1, stride_pix1,
+                      pix2 + 4 * stride_pix2, stride_pix2, diff);
+    sum = vaddq_u16(sum, hadamard_4x4_quad_acc(diff));
 
-    uint16x8_t sum0 = vaddq_u16(out[0], out[1]);
-    uint16x8_t sum1 = vaddq_u16(out[2], out[3]);
-
-    sum0 = vaddq_u16(sum0, sum1);
-
-    return vaddlvq_u16(sum0);
+    return vaddlvq_u16(sum);
 }
 
 static inline int pixel_satd_16x16_neon(const uint8_t *pix1, intptr_t stride_pix1,
                                         const uint8_t *pix2, intptr_t stride_pix2)
 {
-    uint16x8_t sum[2], out[2];
     int16x8_t diff[8];
 
     load_diff_u8x16x4(pix1, stride_pix1, pix2, stride_pix2, diff);
-    hadamard_4x4_quad(diff, out);
-    sum[0] = out[0];
-    sum[1] = out[1];
+    uint16x8_t sum = hadamard_4x4_quad_acc(diff);
 
     load_diff_u8x16x4(pix1 + 4 * stride_pix1, stride_pix1,
                       pix2 + 4 * stride_pix2, stride_pix2, diff);
-    hadamard_4x4_quad(diff, out);
-    sum[0] = vaddq_u16(sum[0], out[0]);
-    sum[1] = vaddq_u16(sum[1], out[1]);
+    sum = vaddq_u16(sum, hadamard_4x4_quad_acc(diff));
 
     load_diff_u8x16x4(pix1 + 8 * stride_pix1, stride_pix1,
                       pix2 + 8 * stride_pix2, stride_pix2, diff);
-    hadamard_4x4_quad(diff, out);
-    sum[0] = vaddq_u16(sum[0], out[0]);
-    sum[1] = vaddq_u16(sum[1], out[1]);
+    sum = vaddq_u16(sum, hadamard_4x4_quad_acc(diff));
 
     load_diff_u8x16x4(pix1 + 12 * stride_pix1, stride_pix1,
                       pix2 + 12 * stride_pix2, stride_pix2, diff);
-    hadamard_4x4_quad(diff, out);
-    sum[0] = vaddq_u16(sum[0], out[0]);
-    sum[1] = vaddq_u16(sum[1], out[1]);
+    sum = vaddq_u16(sum, hadamard_4x4_quad_acc(diff));
 
-    uint32x4_t sum0 = vpaddlq_u16(sum[0]);
-    uint32x4_t sum1 = vpaddlq_u16(sum[1]);
-
-    sum0 = vaddq_u32(sum0, sum1);
-
-    return vaddvq_u32(sum0);
+    return vaddlvq_u16(sum);
 }
 
 static inline int pixel_sa8d_8x8_neon(const uint8_t *pix1, intptr_t stride_pix1,
@@ -637,35 +649,25 @@ static inline int pixel_sa8d_8x8_neon(const uint8_t *pix1, intptr_t stride_pix1,
 static inline int pixel_sa8d_16x16_neon(const uint8_t *pix1, intptr_t stride_pix1,
                                         const uint8_t *pix2, intptr_t stride_pix2)
 {
-    int16x8_t diff[8];
-    uint16x8_t res[2];
-    uint32x4_t sum0, sum1;
+    int16x8_t diff_l[8];
+    int16x8_t diff_h[8];
 
-    load_diff_u8x8x8(pix1, stride_pix1, pix2, stride_pix2, diff);
-    hadamard_8x8(diff, res);
-    sum0 = vpaddlq_u16(res[0]);
-    sum1 = vpaddlq_u16(res[1]);
+    load_diff_u8x16x8(pix1, stride_pix1, pix2, stride_pix2, diff_l, diff_h);
+    uint16x8_t res_l[2];
+    uint16x8_t res_h[2];
+    hadamard_8x8(diff_l, res_l);
+    hadamard_8x8(diff_h, res_h);
+    uint16x8_t sum0 = vaddq_u16(res_l[0], res_h[0]);
+    uint16x8_t sum1 = vaddq_u16(res_l[1], res_h[1]);
 
-    load_diff_u8x8x8(pix1 + 8, stride_pix1, pix2 + 8, stride_pix2, diff);
-    hadamard_8x8(diff, res);
-    sum0 = vpadalq_u16(sum0, res[0]);
-    sum1 = vpadalq_u16(sum1, res[1]);
+    load_diff_u8x16x8(pix1 + 8 * stride_pix1, stride_pix1,
+                      pix2 + 8 * stride_pix2, stride_pix2, diff_l, diff_h);
+    hadamard_8x8(diff_l, res_l);
+    hadamard_8x8(diff_h, res_h);
+    sum0 = vaddq_u16(sum0, vaddq_u16(res_l[0], res_h[0]));
+    sum1 = vaddq_u16(sum1, vaddq_u16(res_l[1], res_h[1]));
 
-    load_diff_u8x8x8(pix1 + 8 * stride_pix1, stride_pix1,
-                     pix2 + 8 * stride_pix2, stride_pix2, diff);
-    hadamard_8x8(diff, res);
-    sum0 = vpadalq_u16(sum0, res[0]);
-    sum1 = vpadalq_u16(sum1, res[1]);
-
-    load_diff_u8x8x8(pix1 + 8 * stride_pix1 + 8, stride_pix1,
-                     pix2 + 8 * stride_pix2 + 8, stride_pix2, diff);
-    hadamard_8x8(diff, res);
-    sum0 = vpadalq_u16(sum0, res[0]);
-    sum1 = vpadalq_u16(sum1, res[1]);
-
-    sum0 = vaddq_u32(sum0, sum1);
-
-    return (vaddvq_u32(sum0) + 1) >> 1;
+    return (vaddlvq_u16(sum0) + vaddlvq_u16(sum1) + 1) >> 1;
 }
 
 #endif // HIGH_BIT_DEPTH

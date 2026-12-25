@@ -142,22 +142,53 @@ static inline void load_diff_u8x8x8(const uint8_t *pix1, intptr_t stride_pix1,
                      stride_pix2, diff + 4);
 }
 
+static inline int16x8_t load_diff_u8x16_low(const uint8x16_t s, const uint8x16_t r)
+{
+    return vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s), vget_low_u8(r)));
+}
+
+static inline int16x8_t load_diff_u8x16_high(const uint8x16_t s, const uint8x16_t r)
+{
+    return vreinterpretq_s16_u16(vsubl_high_u8(s, r));
+}
+
+static inline void load_diff_u8x16x1(const uint8_t *pix1, const uint8_t *pix2,
+                                     int16x8_t *low, int16x8_t *high)
+{
+    const uint8x16_t s = vld1q_u8(pix1);
+    const uint8x16_t r = vld1q_u8(pix2);
+
+    *low = load_diff_u8x16_low(s, r);
+    *high = load_diff_u8x16_high(s, r);
+}
+
 static inline void load_diff_u8x16x4(const uint8_t *pix1, intptr_t stride_pix1,
                                      const uint8_t *pix2, intptr_t stride_pix2,
                                      int16x8_t diff[8])
 {
-    uint8x16_t s[4], r[4];
-    load_u8x16xn<4>(pix1, stride_pix1, s);
-    load_u8x16xn<4>(pix2, stride_pix2, r);
+    load_diff_u8x16x1(pix1 + 0 * stride_pix1, pix2 + 0 * stride_pix2, &diff[0], &diff[4]);
+    load_diff_u8x16x1(pix1 + 1 * stride_pix1, pix2 + 1 * stride_pix2, &diff[1], &diff[5]);
+    load_diff_u8x16x1(pix1 + 2 * stride_pix1, pix2 + 2 * stride_pix2, &diff[2], &diff[6]);
+    load_diff_u8x16x1(pix1 + 3 * stride_pix1, pix2 + 3 * stride_pix2, &diff[3], &diff[7]);
+}
 
-    diff[0] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s[0]), vget_low_u8(r[0])));
-    diff[1] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s[1]), vget_low_u8(r[1])));
-    diff[2] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s[2]), vget_low_u8(r[2])));
-    diff[3] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s[3]), vget_low_u8(r[3])));
-    diff[4] = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(s[0]), vget_high_u8(r[0])));
-    diff[5] = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(s[1]), vget_high_u8(r[1])));
-    diff[6] = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(s[2]), vget_high_u8(r[2])));
-    diff[7] = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(s[3]), vget_high_u8(r[3])));
+static inline void load_diff_u8x16x4_split(const uint8_t *pix1, intptr_t stride_pix1,
+                                           const uint8_t *pix2, intptr_t stride_pix2,
+                                           int16x8_t low[4], int16x8_t high[4])
+{
+    load_diff_u8x16x1(pix1 + 0 * stride_pix1, pix2 + 0 * stride_pix2, &low[0], &high[0]);
+    load_diff_u8x16x1(pix1 + 1 * stride_pix1, pix2 + 1 * stride_pix2, &low[1], &high[1]);
+    load_diff_u8x16x1(pix1 + 2 * stride_pix1, pix2 + 2 * stride_pix2, &low[2], &high[2]);
+    load_diff_u8x16x1(pix1 + 3 * stride_pix1, pix2 + 3 * stride_pix2, &low[3], &high[3]);
+}
+
+static inline void load_diff_u8x16x8(const uint8_t *pix1, intptr_t stride_pix1,
+                                     const uint8_t *pix2, intptr_t stride_pix2,
+                                     int16x8_t low[8], int16x8_t high[8])
+{
+    load_diff_u8x16x4_split(pix1, stride_pix1, pix2, stride_pix2, low, high);
+    load_diff_u8x16x4_split(pix1 + 4 * stride_pix1, stride_pix1,
+                            pix2 + 4 * stride_pix2, stride_pix2, low + 4, high + 4);
 }
 
 #endif // HIGH_BIT_DEPTH
