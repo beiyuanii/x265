@@ -60,7 +60,8 @@ void inline filter4_s16x4_sum(const int16x4_t *s, const int16x4_t f,
     }
     else
     {
-        sum = vmlal_lane_s16(c, s[0], f, 0);
+        sum = vmull_lane_s16(s[0], f, 0);
+        sum = vaddq_s32(sum, c);
         sum = vmlal_lane_s16(sum, s[1], f, 1);
         sum = vmlal_lane_s16(sum, s[2], f, 2);
         sum = vmlal_lane_s16(sum, s[3], f, 3);
@@ -101,33 +102,44 @@ void inline filter4x2_sp_s16x4(const int16x4_t *s0, const int16x4_t *s1,
 }
 
 template<bool coeff4>
-void inline filter4_s16x8_sum(const int16x8_t *s, const int16x4_t f,
-                              const int32x4_t c, int32x4_t &sum_lo, int32x4_t &sum_hi)
+void inline filter4_s16x8_sum4(const int16x8_t s0, const int16x8_t s1,
+                               const int16x8_t s2, const int16x8_t s3,
+                               const int16x4_t f, const int32x4_t c,
+                               int32x4_t &sum_lo, int32x4_t &sum_hi)
 {
     if (coeff4)
     {
         // { -4, 36, 36, -4 }
-        int16x8_t sum03 = vaddq_s16(s[0], s[3]);
-        int16x8_t sum12 = vaddq_s16(s[1], s[2]);
+        const int16x8_t sum03 = vaddq_s16(s0, s3);
+        const int16x8_t sum12 = vaddq_s16(s1, s2);
 
         sum_lo = vmlal_n_s16(c, vget_low_s16(sum12), 9);
         sum_hi = vmlal_n_s16(c, vget_high_s16(sum12), 9);
 
         sum_lo = vsubw_s16(sum_lo, vget_low_s16(sum03));
-        sum_hi = vsubw_s16(sum_hi, vget_high_s16(sum03));
+        sum_hi = vsubw_high_s16(sum_hi, sum03);
     }
     else
     {
-        sum_lo = vmlal_lane_s16(c, vget_low_s16(s[0]), f, 0);
-        sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s[1]), f, 1);
-        sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s[2]), f, 2);
-        sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s[3]), f, 3);
+        sum_lo = vmull_lane_s16(vget_low_s16(s0), f, 0);
+        sum_lo = vaddq_s32(sum_lo, c);
+        sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s1), f, 1);
+        sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s2), f, 2);
+        sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s3), f, 3);
 
-        sum_hi = vmlal_lane_s16(c, vget_high_s16(s[0]), f, 0);
-        sum_hi = vmlal_lane_s16(sum_hi, vget_high_s16(s[1]), f, 1);
-        sum_hi = vmlal_lane_s16(sum_hi, vget_high_s16(s[2]), f, 2);
-        sum_hi = vmlal_lane_s16(sum_hi, vget_high_s16(s[3]), f, 3);
+        sum_hi = vmull_high_lane_s16(s0, f, 0);
+        sum_hi = vaddq_s32(sum_hi, c);
+        sum_hi = vmlal_high_lane_s16(sum_hi, s1, f, 1);
+        sum_hi = vmlal_high_lane_s16(sum_hi, s2, f, 2);
+        sum_hi = vmlal_high_lane_s16(sum_hi, s3, f, 3);
     }
+}
+
+template<bool coeff4>
+void inline filter4_s16x8_sum(const int16x8_t *s, const int16x4_t f,
+                              const int32x4_t c, int32x4_t &sum_lo, int32x4_t &sum_hi)
+{
+    filter4_s16x8_sum4<coeff4>(s[0], s[1], s[2], s[3], f, c, sum_lo, sum_hi);
 }
 
 template<bool coeff4, int shift>
@@ -161,6 +173,60 @@ void inline filter4_sp_s16x8(const int16x8_t *s, const int16x4_t f,
     const int shift_offset = coeff4 ? shift - 2 : shift;
 
     d = vqshrun_n_s16(sum, shift_offset);
+}
+
+template<bool coeff4, int shift>
+__attribute__((always_inline)) inline void filter4_ss_s16x8_row(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x4_t f, const int32x4_t c, int16x8_t &d)
+{
+    int32x4_t sum_lo;
+    int32x4_t sum_hi;
+
+    filter4_s16x8_sum4<coeff4>(s0, s1, s2, s3, f, c, sum_lo, sum_hi);
+
+    const int shift_offset = coeff4 ? shift - 2 : shift;
+
+    d = vcombine_s16(vshrn_n_s32(sum_lo, shift_offset),
+                     vshrn_n_s32(sum_hi, shift_offset));
+}
+
+template<bool coeff4, int shift>
+__attribute__((always_inline)) inline void filter4_sp_s16x8_row(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x4_t f, const int32x4_t c, const uint8x16_t shr_tbl, uint8x8_t &d)
+{
+    int32x4_t sum_lo;
+    int32x4_t sum_hi;
+
+    filter4_s16x8_sum4<coeff4>(s0, s1, s2, s3, f, c, sum_lo, sum_hi);
+
+    const int16x8_t sum = vtbl2q_s32_s16(sum_lo, sum_hi, shr_tbl);
+    const int shift_offset = coeff4 ? shift - 2 : shift;
+
+    d = vqshrun_n_s16(sum, shift_offset);
+}
+
+template<bool coeff4, int shift>
+__attribute__((always_inline)) inline void interp4_vert_ss_row(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x4_t f, const int32x4_t c, int16_t *d)
+{
+    int16x8_t res;
+
+    filter4_ss_s16x8_row<coeff4, shift>(s0, s1, s2, s3, f, c, res);
+    vst1q_s16(d, res);
+}
+
+template<bool coeff4, int shift>
+__attribute__((always_inline)) inline void interp4_vert_sp_row(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x4_t f, const int32x4_t c, const uint8x16_t shr_tbl, uint8_t *d)
+{
+    uint8x8_t res;
+
+    filter4_sp_s16x8_row<coeff4, shift>(s0, s1, s2, s3, f, c, shr_tbl, res);
+    vst1_u8(d, res);
 }
 
 template<bool coeff4, int width, int height>
@@ -259,45 +325,201 @@ void interp4_vert_ss_neon(const int16_t *src, intptr_t srcStride, int16_t *dst,
             const int16_t *s = src;
             int16_t *d = dst;
 
-            int16x8_t in[7];
-            load_s16x8xn<3>(s, srcStride, in);
-            s += 3 * srcStride;
+            if (height <= 8) {
+                int16x8_t s0 = vld1q_s16(s);
+                s += srcStride;
+                int16x8_t s1 = vld1q_s16(s);
+                s += srcStride;
+                int16x8_t s2 = vld1q_s16(s);
+                s += srcStride;
 
-            for (int row = 0; row + 4 <= height; row += 4)
-            {
-                load_s16x8xn<4>(s, srcStride, in + 3);
+                for (int row = 0; row + 4 <= height; row += 4) {
+                    const int16x8_t s3 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_ss_row<coeff4, shift>(s0, s1, s2, s3, filter, c, d);
+                    d += dstStride;
+                    s0 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_ss_row<coeff4, shift>(s1, s2, s3, s0, filter, c, d);
+                    d += dstStride;
+                    s1 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_ss_row<coeff4, shift>(s2, s3, s0, s1, filter, c, d);
+                    d += dstStride;
+                    s2 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_ss_row<coeff4, shift>(s3, s0, s1, s2, filter, c, d);
+                    d += dstStride;
+                }
 
-                int16x8_t res[4];
-                filter4_ss_s16x8<coeff4, shift>(in + 0, filter, c, res[0]);
-                filter4_ss_s16x8<coeff4, shift>(in + 1, filter, c, res[1]);
-                filter4_ss_s16x8<coeff4, shift>(in + 2, filter, c, res[2]);
-                filter4_ss_s16x8<coeff4, shift>(in + 3, filter, c, res[3]);
+                if (height & 2) {
+                    const int16x8_t s3 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_ss_row<coeff4, shift>(s0, s1, s2, s3, filter, c, d);
+                    d += dstStride;
+                    s0 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_ss_row<coeff4, shift>(s1, s2, s3, s0, filter, c, d);
+                    d += dstStride;
+                }
+            } else {
+                int16x8_t in[7];
+                load_s16x8xn<3>(s, srcStride, in);
+                s += 3 * srcStride;
 
-                store_s16x8xn<4>(d, dstStride, res);
+                for (int row = 0; row + 4 <= height; row += 4) {
+                    load_s16x8xn<4>(s, srcStride, in + 3);
 
-                in[0] = in[4];
-                in[1] = in[5];
-                in[2] = in[6];
+                    int16x8_t res[4];
+                    filter4_ss_s16x8<coeff4, shift>(in + 0, filter, c, res[0]);
+                    filter4_ss_s16x8<coeff4, shift>(in + 1, filter, c, res[1]);
+                    filter4_ss_s16x8<coeff4, shift>(in + 2, filter, c, res[2]);
+                    filter4_ss_s16x8<coeff4, shift>(in + 3, filter, c, res[3]);
 
-                s += 4 * srcStride;
-                d += 4 * dstStride;
-            }
+                    store_s16x8xn<4>(d, dstStride, res);
 
-            if (height & 2)
-            {
-                load_s16x8xn<2>(s, srcStride, in + 3);
+                    in[0] = in[4];
+                    in[1] = in[5];
+                    in[2] = in[6];
 
-                int16x8_t res[2];
-                filter4_ss_s16x8<coeff4, shift>(in + 0, filter, c, res[0]);
-                filter4_ss_s16x8<coeff4, shift>(in + 1, filter, c, res[1]);
+                    s += 4 * srcStride;
+                    d += 4 * dstStride;
+                }
 
-                store_s16x8xn<2>(d, dstStride, res);
+                if (height & 2) {
+                    load_s16x8xn<2>(s, srcStride, in + 3);
+
+                    int16x8_t res[2];
+                    filter4_ss_s16x8<coeff4, shift>(in + 0, filter, c, res[0]);
+                    filter4_ss_s16x8<coeff4, shift>(in + 1, filter, c, res[1]);
+
+                    store_s16x8xn<2>(d, dstStride, res);
+                }
             }
 
             src += 8;
             dst += 8;
         }
     }
+}
+
+template<int coeffIdx>
+void inline filter8_s16x4_fast(const int16x4_t *s, const int16x8_t filter,
+                               const int32x4_t c, int32x4_t &d)
+{
+    if (coeffIdx == 1) {
+        d = vsubl_s16(s[6], s[0]);
+        d = vaddq_s32(d, c);
+        d = vmlal_laneq_s16(d, s[1], filter, 1);
+        d = vmlal_laneq_s16(d, s[2], filter, 2);
+        d = vmlal_laneq_s16(d, s[3], filter, 3);
+        d = vmlal_laneq_s16(d, s[4], filter, 4);
+        d = vmlal_laneq_s16(d, s[5], filter, 5);
+    } else if (coeffIdx == 2) {
+        const int16x4_t sum07 = vadd_s16(s[0], s[7]);
+        const int16x4_t sum16 = vadd_s16(s[1], s[6]);
+        const int16x4_t sum25 = vadd_s16(s[2], s[5]);
+        const int16x4_t sum34 = vadd_s16(s[3], s[4]);
+
+        d = vmull_laneq_s16(sum16, filter, 1);
+        d = vaddq_s32(d, c);
+        d = vmlal_laneq_s16(d, sum25, filter, 2);
+        d = vmlal_laneq_s16(d, sum34, filter, 3);
+        d = vsubw_s16(d, sum07);
+    } else {
+        d = vsubl_s16(s[1], s[7]);
+        d = vaddq_s32(d, c);
+        d = vmlal_laneq_s16(d, s[2], filter, 2);
+        d = vmlal_laneq_s16(d, s[3], filter, 3);
+        d = vmlal_laneq_s16(d, s[4], filter, 4);
+        d = vmlal_laneq_s16(d, s[5], filter, 5);
+        d = vmlal_laneq_s16(d, s[6], filter, 6);
+    }
+}
+
+template<int coeffIdx>
+void inline filter8_s16x8_fast_args(const int16x8_t s0, const int16x8_t s1,
+                                    const int16x8_t s2, const int16x8_t s3,
+                                    const int16x8_t s4, const int16x8_t s5,
+                                    const int16x8_t s6, const int16x8_t s7,
+                                    const int16x8_t filter, const int32x4_t c,
+                                    int32x4_t &d0, int32x4_t &d1)
+{
+    if (coeffIdx == 1) {
+        d0 = vsubl_s16(vget_low_s16(s6), vget_low_s16(s0));
+        d0 = vaddq_s32(d0, c);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s1), filter, 1);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s2), filter, 2);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s3), filter, 3);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s4), filter, 4);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s5), filter, 5);
+
+        d1 = vsubl_s16(vget_high_s16(s6), vget_high_s16(s0));
+        d1 = vaddq_s32(d1, c);
+        d1 = vmlal_laneq_s16(d1, vget_high_s16(s1), filter, 1);
+        d1 = vmlal_laneq_s16(d1, vget_high_s16(s2), filter, 2);
+        d1 = vmlal_laneq_s16(d1, vget_high_s16(s3), filter, 3);
+        d1 = vmlal_laneq_s16(d1, vget_high_s16(s4), filter, 4);
+        d1 = vmlal_laneq_s16(d1, vget_high_s16(s5), filter, 5);
+    } else if (coeffIdx == 2) {
+        const int16x8_t sum07 = vaddq_s16(s0, s7);
+        const int16x8_t sum16 = vaddq_s16(s1, s6);
+        const int16x8_t sum25 = vaddq_s16(s2, s5);
+        const int16x8_t sum34 = vaddq_s16(s3, s4);
+
+        d0 = vmull_laneq_s16(vget_low_s16(sum16), filter, 1);
+        d0 = vaddq_s32(d0, c);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(sum25), filter, 2);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(sum34), filter, 3);
+        d0 = vsubw_s16(d0, vget_low_s16(sum07));
+
+        d1 = vmull_high_laneq_s16(sum16, filter, 1);
+        d1 = vaddq_s32(d1, c);
+        d1 = vmlal_high_laneq_s16(d1, sum25, filter, 2);
+        d1 = vmlal_high_laneq_s16(d1, sum34, filter, 3);
+        d1 = vsubw_high_s16(d1, sum07);
+    } else {
+        d0 = vsubl_s16(vget_low_s16(s1), vget_low_s16(s7));
+        d0 = vaddq_s32(d0, c);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s2), filter, 2);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s3), filter, 3);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s4), filter, 4);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s5), filter, 5);
+        d0 = vmlal_laneq_s16(d0, vget_low_s16(s6), filter, 6);
+
+        d1 = vsubl_high_s16(s1, s7);
+        d1 = vaddq_s32(d1, c);
+        d1 = vmlal_high_laneq_s16(d1, s2, filter, 2);
+        d1 = vmlal_high_laneq_s16(d1, s3, filter, 3);
+        d1 = vmlal_high_laneq_s16(d1, s4, filter, 4);
+        d1 = vmlal_high_laneq_s16(d1, s5, filter, 5);
+        d1 = vmlal_high_laneq_s16(d1, s6, filter, 6);
+    }
+}
+
+template<int coeffIdx>
+void inline filter8_s16x8_fast(const int16x8_t *s, const int16x8_t filter,
+                               const int32x4_t c, int32x4_t &d0, int32x4_t &d1)
+{
+    filter8_s16x8_fast_args<coeffIdx>(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                                      filter, c, d0, d1);
+}
+
+template<int coeffIdx>
+__attribute__((always_inline)) inline void interp8_vert_ss_row(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x8_t s4, const int16x8_t s5, const int16x8_t s6, const int16x8_t s7,
+    const int16x8_t filter, const int32x4_t c, int16_t *d)
+{
+    int32x4_t sum_lo;
+    int32x4_t sum_hi;
+
+    filter8_s16x8_fast_args<coeffIdx>(s0, s1, s2, s3, s4, s5, s6, s7,
+                                      filter, c, sum_lo, sum_hi);
+
+    const int16x8_t res = vcombine_s16(vshrn_n_s32(sum_lo, IF_FILTER_PREC),
+                                       vshrn_n_s32(sum_hi, IF_FILTER_PREC));
+    vst1q_s16(d, res);
 }
 
 template<int coeffIdx, int width, int height>
@@ -328,10 +550,10 @@ void interp8_vert_ss_neon(const int16_t *src, intptr_t srcStride, int16_t *dst,
 
                 int32x4_t sum_lo[4];
                 int32x4_t sum_hi[4];
-                filter8_s16x8<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
-                filter8_s16x8<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
-                filter8_s16x8<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
-                filter8_s16x8<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
+                filter8_s16x8_fast<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
+                filter8_s16x8_fast<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
+                filter8_s16x8_fast<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
+                filter8_s16x8_fast<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
 
                 int16x8_t sum[4];
                 sum[0] = vcombine_s16(vshrn_n_s32(sum_lo[0], IF_FILTER_PREC),
@@ -370,10 +592,10 @@ void interp8_vert_ss_neon(const int16_t *src, intptr_t srcStride, int16_t *dst,
             load_s16x4xn<4>(s, srcStride, in + 7);
 
             int32x4_t sum[4];
-            filter8_s16x4<coeffIdx>(in + 0, filter, c, sum[0]);
-            filter8_s16x4<coeffIdx>(in + 1, filter, c, sum[1]);
-            filter8_s16x4<coeffIdx>(in + 2, filter, c, sum[2]);
-            filter8_s16x4<coeffIdx>(in + 3, filter, c, sum[3]);
+            filter8_s16x4_fast<coeffIdx>(in + 0, filter, c, sum[0]);
+            filter8_s16x4_fast<coeffIdx>(in + 1, filter, c, sum[1]);
+            filter8_s16x4_fast<coeffIdx>(in + 2, filter, c, sum[2]);
+            filter8_s16x4_fast<coeffIdx>(in + 3, filter, c, sum[3]);
 
             int16x4_t sum_s16[4];
             sum_s16[0] = vshrn_n_s32(sum[0], IF_FILTER_PREC);
@@ -402,43 +624,84 @@ void interp8_vert_ss_neon(const int16_t *src, intptr_t srcStride, int16_t *dst,
             const int16_t *s = src;
             int16_t *d = dst;
 
-            int16x8_t in[11];
-            load_s16x8xn<7>(s, srcStride, in);
-            s += 7 * srcStride;
+            int16x8_t s0 = vld1q_s16(s);
+            s += srcStride;
+            int16x8_t s1 = vld1q_s16(s);
+            s += srcStride;
+            int16x8_t s2 = vld1q_s16(s);
+            s += srcStride;
+            int16x8_t s3 = vld1q_s16(s);
+            s += srcStride;
+            int16x8_t s4 = vld1q_s16(s);
+            s += srcStride;
+            int16x8_t s5 = vld1q_s16(s);
+            s += srcStride;
+            int16x8_t s6 = vld1q_s16(s);
+            s += srcStride;
 
-            for (int row = 0; row < height; row += 4)
-            {
-                load_s16x8xn<4>(s, srcStride, in + 7);
+            for (int row = 0; row + 8 <= height; row += 8) {
+                const int16x8_t s7 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s0, s1, s2, s3, s4, s5, s6, s7,
+                                              filter, c, d);
+                d += dstStride;
+                s0 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s1, s2, s3, s4, s5, s6, s7, s0,
+                                              filter, c, d);
+                d += dstStride;
+                s1 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s2, s3, s4, s5, s6, s7, s0, s1,
+                                              filter, c, d);
+                d += dstStride;
+                s2 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s3, s4, s5, s6, s7, s0, s1, s2,
+                                              filter, c, d);
+                d += dstStride;
+                s3 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s4, s5, s6, s7, s0, s1, s2, s3,
+                                              filter, c, d);
+                d += dstStride;
+                s4 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s5, s6, s7, s0, s1, s2, s3, s4,
+                                              filter, c, d);
+                d += dstStride;
+                s5 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s6, s7, s0, s1, s2, s3, s4, s5,
+                                              filter, c, d);
+                d += dstStride;
+                s6 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s7, s0, s1, s2, s3, s4, s5, s6,
+                                              filter, c, d);
+                d += dstStride;
+            }
 
-                int32x4_t sum_lo[4];
-                int32x4_t sum_hi[4];
-                filter8_s16x8<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
-                filter8_s16x8<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
-                filter8_s16x8<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
-                filter8_s16x8<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
-
-                int16x8_t sum[4];
-                sum[0] = vcombine_s16(vshrn_n_s32(sum_lo[0], IF_FILTER_PREC),
-                                      vshrn_n_s32(sum_hi[0], IF_FILTER_PREC));
-                sum[1] = vcombine_s16(vshrn_n_s32(sum_lo[1], IF_FILTER_PREC),
-                                      vshrn_n_s32(sum_hi[1], IF_FILTER_PREC));
-                sum[2] = vcombine_s16(vshrn_n_s32(sum_lo[2], IF_FILTER_PREC),
-                                      vshrn_n_s32(sum_hi[2], IF_FILTER_PREC));
-                sum[3] = vcombine_s16(vshrn_n_s32(sum_lo[3], IF_FILTER_PREC),
-                                      vshrn_n_s32(sum_hi[3], IF_FILTER_PREC));
-
-                store_s16x8xn<4>(d, dstStride, sum);
-
-                in[0] = in[4];
-                in[1] = in[5];
-                in[2] = in[6];
-                in[3] = in[7];
-                in[4] = in[8];
-                in[5] = in[9];
-                in[6] = in[10];
-
-                s += 4 * srcStride;
-                d += 4 * dstStride;
+            if (height & 4) {
+                const int16x8_t s7 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s0, s1, s2, s3, s4, s5, s6, s7,
+                                              filter, c, d);
+                d += dstStride;
+                s0 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s1, s2, s3, s4, s5, s6, s7, s0,
+                                              filter, c, d);
+                d += dstStride;
+                s1 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s2, s3, s4, s5, s6, s7, s0, s1,
+                                              filter, c, d);
+                d += dstStride;
+                s2 = vld1q_s16(s);
+                s += srcStride;
+                interp8_vert_ss_row<coeffIdx>(s3, s4, s5, s6, s7, s0, s1, s2,
+                                              filter, c, d);
             }
 
             src += 8;
@@ -1805,45 +2068,88 @@ void interp4_vert_sp_neon(const int16_t *src, intptr_t srcStride, uint8_t *dst,
             const int16_t *s = src;
             uint8_t *d = dst;
 
-            int16x8_t in[7];
-            load_s16x8xn<3>(s, srcStride, in);
-            s += 3 * srcStride;
+            if (height <= 8) {
+                int16x8_t s0 = vld1q_s16(s);
+                s += srcStride;
+                int16x8_t s1 = vld1q_s16(s);
+                s += srcStride;
+                int16x8_t s2 = vld1q_s16(s);
+                s += srcStride;
 
-            for (int row = 0; row + 4 <= height; row += 4)
-            {
-                load_s16x8xn<4>(s, srcStride, in + 3);
+                for (int row = 0; row + 4 <= height; row += 4) {
+                    const int16x8_t s3 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_sp_row<coeff4, shift_offset>(s0, s1, s2, s3, filter, offset,
+                                                              shr_tbl, d);
+                    d += dstStride;
+                    s0 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_sp_row<coeff4, shift_offset>(s1, s2, s3, s0, filter, offset,
+                                                              shr_tbl, d);
+                    d += dstStride;
+                    s1 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_sp_row<coeff4, shift_offset>(s2, s3, s0, s1, filter, offset,
+                                                              shr_tbl, d);
+                    d += dstStride;
+                    s2 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_sp_row<coeff4, shift_offset>(s3, s0, s1, s2, filter, offset,
+                                                              shr_tbl, d);
+                    d += dstStride;
+                }
 
-                uint8x8_t sum[4];
-                filter4_sp_s16x8<coeff4, shift_offset>(in + 0, filter, offset, shr_tbl,
-                                                       sum[0]);
-                filter4_sp_s16x8<coeff4, shift_offset>(in + 1, filter, offset, shr_tbl,
-                                                       sum[1]);
-                filter4_sp_s16x8<coeff4, shift_offset>(in + 2, filter, offset, shr_tbl,
-                                                       sum[2]);
-                filter4_sp_s16x8<coeff4, shift_offset>(in + 3, filter, offset, shr_tbl,
-                                                       sum[3]);
+                if (height & 2) {
+                    const int16x8_t s3 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_sp_row<coeff4, shift_offset>(s0, s1, s2, s3, filter, offset,
+                                                              shr_tbl, d);
+                    d += dstStride;
+                    s0 = vld1q_s16(s);
+                    s += srcStride;
+                    interp4_vert_sp_row<coeff4, shift_offset>(s1, s2, s3, s0, filter, offset,
+                                                              shr_tbl, d);
+                    d += dstStride;
+                }
+            } else {
+                int16x8_t in[7];
+                load_s16x8xn<3>(s, srcStride, in);
+                s += 3 * srcStride;
 
-                store_u8x8xn<4>(d, dstStride, sum);
+                for (int row = 0; row + 4 <= height; row += 4) {
+                    load_s16x8xn<4>(s, srcStride, in + 3);
 
-                in[0] = in[4];
-                in[1] = in[5];
-                in[2] = in[6];
+                    uint8x8_t sum[4];
+                    filter4_sp_s16x8<coeff4, shift_offset>(in + 0, filter, offset, shr_tbl,
+                                                           sum[0]);
+                    filter4_sp_s16x8<coeff4, shift_offset>(in + 1, filter, offset, shr_tbl,
+                                                           sum[1]);
+                    filter4_sp_s16x8<coeff4, shift_offset>(in + 2, filter, offset, shr_tbl,
+                                                           sum[2]);
+                    filter4_sp_s16x8<coeff4, shift_offset>(in + 3, filter, offset, shr_tbl,
+                                                           sum[3]);
 
-                s += 4 * srcStride;
-                d += 4 * dstStride;
-            }
+                    store_u8x8xn<4>(d, dstStride, sum);
 
-            if (height & 2)
-            {
-                load_s16x8xn<2>(s, srcStride, in + 3);
+                    in[0] = in[4];
+                    in[1] = in[5];
+                    in[2] = in[6];
 
-                uint8x8_t sum[2];
-                filter4_sp_s16x8<coeff4, shift_offset>(in + 0, filter, offset, shr_tbl,
-                                                       sum[0]);
-                filter4_sp_s16x8<coeff4, shift_offset>(in + 1, filter, offset, shr_tbl,
-                                                       sum[1]);
+                    s += 4 * srcStride;
+                    d += 4 * dstStride;
+                }
 
-                store_u8x8xn<2>(d, dstStride, sum);
+                if (height & 2) {
+                    load_s16x8xn<2>(s, srcStride, in + 3);
+
+                    uint8x8_t sum[2];
+                    filter4_sp_s16x8<coeff4, shift_offset>(in + 0, filter, offset, shr_tbl,
+                                                           sum[0]);
+                    filter4_sp_s16x8<coeff4, shift_offset>(in + 1, filter, offset, shr_tbl,
+                                                           sum[1]);
+
+                    store_u8x8xn<2>(d, dstStride, sum);
+                }
             }
 
             src += 8;
@@ -1886,10 +2192,10 @@ void interp8_vert_sp_neon(const int16_t *src, intptr_t srcStride, pixel *dst,
                 load_s16x8xn<4>(s, srcStride, in + 7);
 
                 int32x4_t sum_lo[4], sum_hi[4];
-                filter8_s16x8<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
-                filter8_s16x8<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
-                filter8_s16x8<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
-                filter8_s16x8<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
+                filter8_s16x8_fast<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
+                filter8_s16x8_fast<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
+                filter8_s16x8_fast<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
+                filter8_s16x8_fast<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
 
                 int16x8_t sum[4];
                 sum[0] = vtbl2q_s32_s16(sum_lo[0], sum_hi[0], shr_tbl);
@@ -1930,10 +2236,10 @@ void interp8_vert_sp_neon(const int16_t *src, intptr_t srcStride, pixel *dst,
             load_s16x4xn<4>(s, srcStride, in + 7);
 
             int32x4_t sum[4];
-            filter8_s16x4<coeffIdx>(in + 0, filter, c, sum[0]);
-            filter8_s16x4<coeffIdx>(in + 1, filter, c, sum[1]);
-            filter8_s16x4<coeffIdx>(in + 2, filter, c, sum[2]);
-            filter8_s16x4<coeffIdx>(in + 3, filter, c, sum[3]);
+            filter8_s16x4_fast<coeffIdx>(in + 0, filter, c, sum[0]);
+            filter8_s16x4_fast<coeffIdx>(in + 1, filter, c, sum[1]);
+            filter8_s16x4_fast<coeffIdx>(in + 2, filter, c, sum[2]);
+            filter8_s16x4_fast<coeffIdx>(in + 3, filter, c, sum[3]);
 
             int16x8_t sum_s16[2];
             sum_s16[0] = vtbl2q_s32_s16(sum[0], sum[1], shr_tbl);
@@ -1973,10 +2279,10 @@ void interp8_vert_sp_neon(const int16_t *src, intptr_t srcStride, pixel *dst,
                 load_s16x8xn<4>(s, srcStride, in + 7);
 
                 int32x4_t sum_lo[4], sum_hi[4];
-                filter8_s16x8<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
-                filter8_s16x8<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
-                filter8_s16x8<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
-                filter8_s16x8<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
+                filter8_s16x8_fast<coeffIdx>(in + 0, filter, c, sum_lo[0], sum_hi[0]);
+                filter8_s16x8_fast<coeffIdx>(in + 1, filter, c, sum_lo[1], sum_hi[1]);
+                filter8_s16x8_fast<coeffIdx>(in + 2, filter, c, sum_lo[2], sum_hi[2]);
+                filter8_s16x8_fast<coeffIdx>(in + 3, filter, c, sum_lo[3], sum_hi[3]);
 
                 int16x8_t sum[4];
                 sum[0] = vtbl2q_s32_s16(sum_lo[0], sum_hi[0], shr_tbl);
@@ -2065,8 +2371,8 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
 
             load_u8x16xn<8>(s + 0 * srcStride, 1, h_s);
             filter8_u8x16<coeffIdx>(h_s, h_offset, v_s0[7], v_s1[7]);
-            filter8_s16x8<coeffIdy>(v_s0 + 0, v_filter, v_offset, sum_lo[0], sum_hi[0]);
-            filter8_s16x8<coeffIdy>(v_s1 + 0, v_filter, v_offset, sum_lo[1], sum_hi[1]);
+            filter8_s16x8_fast<coeffIdy>(v_s0 + 0, v_filter, v_offset, sum_lo[0], sum_hi[0]);
+            filter8_s16x8_fast<coeffIdy>(v_s1 + 0, v_filter, v_offset, sum_lo[1], sum_hi[1]);
             v_s0[0] = v_s0[4];
             v_s1[0] = v_s1[4];
             res_lo[0] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[0], sum_hi[0], shr_tbl),
@@ -2076,8 +2382,8 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
 
             load_u8x16xn<8>(s + 1 * srcStride, 1, h_s);
             filter8_u8x16<coeffIdx>(h_s, h_offset, v_s0[8], v_s1[8]);
-            filter8_s16x8<coeffIdy>(v_s0 + 1, v_filter, v_offset, sum_lo[2], sum_hi[2]);
-            filter8_s16x8<coeffIdy>(v_s1 + 1, v_filter, v_offset, sum_lo[3], sum_hi[3]);
+            filter8_s16x8_fast<coeffIdy>(v_s0 + 1, v_filter, v_offset, sum_lo[2], sum_hi[2]);
+            filter8_s16x8_fast<coeffIdy>(v_s1 + 1, v_filter, v_offset, sum_lo[3], sum_hi[3]);
             v_s0[1] = v_s0[5];
             v_s1[1] = v_s1[5];
             res_lo[1] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[2], sum_hi[2], shr_tbl),
@@ -2087,8 +2393,8 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
 
             load_u8x16xn<8>(s + 2 * srcStride, 1, h_s);
             filter8_u8x16<coeffIdx>(h_s, h_offset, v_s0[9], v_s1[9]);
-            filter8_s16x8<coeffIdy>(v_s0 + 2, v_filter, v_offset, sum_lo[4], sum_hi[4]);
-            filter8_s16x8<coeffIdy>(v_s1 + 2, v_filter, v_offset, sum_lo[5], sum_hi[5]);
+            filter8_s16x8_fast<coeffIdy>(v_s0 + 2, v_filter, v_offset, sum_lo[4], sum_hi[4]);
+            filter8_s16x8_fast<coeffIdy>(v_s1 + 2, v_filter, v_offset, sum_lo[5], sum_hi[5]);
             v_s0[2] = v_s0[6];
             v_s1[2] = v_s1[6];
             res_lo[2] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[4], sum_hi[4], shr_tbl),
@@ -2098,8 +2404,8 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
 
             load_u8x16xn<8>(s + 3 * srcStride, 1, h_s);
             filter8_u8x16<coeffIdx>(h_s, h_offset, v_s0[10], v_s1[10]);
-            filter8_s16x8<coeffIdy>(v_s0 + 3, v_filter, v_offset, sum_lo[6], sum_hi[6]);
-            filter8_s16x8<coeffIdy>(v_s1 + 3, v_filter, v_offset, sum_lo[7], sum_hi[7]);
+            filter8_s16x8_fast<coeffIdy>(v_s0 + 3, v_filter, v_offset, sum_lo[6], sum_hi[6]);
+            filter8_s16x8_fast<coeffIdy>(v_s1 + 3, v_filter, v_offset, sum_lo[7], sum_hi[7]);
             v_s0[3] = v_s0[7];
             v_s1[3] = v_s1[7];
             res_lo[3] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[6], sum_hi[6], shr_tbl),
@@ -2165,11 +2471,11 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
 
             load_u8x8xn<8>(s + 0 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, v_s[7]);
-            filter8_s16x8<coeffIdy>(v_s + 0, v_filter, v_offset, sum_lo[0], sum_hi[0]);
+            filter8_s16x8_fast<coeffIdy>(v_s + 0, v_filter, v_offset, sum_lo[0], sum_hi[0]);
 
             load_u8x8xn<8>(s + 1 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, v_s[8]);
-            filter8_s16x8<coeffIdy>(v_s + 1, v_filter, v_offset, sum_lo[1], sum_hi[1]);
+            filter8_s16x8_fast<coeffIdy>(v_s + 1, v_filter, v_offset, sum_lo[1], sum_hi[1]);
             v_s[0] = v_s[4];
             v_s[1] = v_s[5];
             res[0] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[0], sum_hi[0], shr_tbl),
@@ -2179,11 +2485,11 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
 
             load_u8x8xn<8>(s + 2 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, v_s[9]);
-            filter8_s16x8<coeffIdy>(v_s + 2, v_filter, v_offset, sum_lo[2], sum_hi[2]);
+            filter8_s16x8_fast<coeffIdy>(v_s + 2, v_filter, v_offset, sum_lo[2], sum_hi[2]);
 
             load_u8x8xn<8>(s + 3 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, v_s[10]);
-            filter8_s16x8<coeffIdy>(v_s + 3, v_filter, v_offset, sum_lo[3], sum_hi[3]);
+            filter8_s16x8_fast<coeffIdy>(v_s + 3, v_filter, v_offset, sum_lo[3], sum_hi[3]);
             v_s[2] = v_s[6];
             v_s[3] = v_s[7];
             res[2] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[2], sum_hi[2], shr_tbl),
@@ -2252,25 +2558,25 @@ void interp8_hv_pp_neon(const pixel *src, intptr_t srcStride, pixel *dst,
             load_u8x8xn<8>(s + 0 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, t_v_s[7]);
             v_s[7] = vget_low_s16(t_v_s[7]);
-            filter8_s16x4<coeffIdy>(v_s + 0, v_filter, v_offset, sum[0]);
+            filter8_s16x4_fast<coeffIdy>(v_s + 0, v_filter, v_offset, sum[0]);
             v_s[0] = v_s[4];
 
             load_u8x8xn<8>(s + 1 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, t_v_s[8]);
             v_s[8] = vget_low_s16(t_v_s[8]);
-            filter8_s16x4<coeffIdy>(v_s + 1, v_filter, v_offset, sum[1]);
+            filter8_s16x4_fast<coeffIdy>(v_s + 1, v_filter, v_offset, sum[1]);
             v_s[1] = v_s[5];
 
             load_u8x8xn<8>(s + 2 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, t_v_s[9]);
             v_s[9] = vget_low_s16(t_v_s[9]);
-            filter8_s16x4<coeffIdy>(v_s + 2, v_filter, v_offset, sum[2]);
+            filter8_s16x4_fast<coeffIdy>(v_s + 2, v_filter, v_offset, sum[2]);
             v_s[2] = v_s[6];
 
             load_u8x8xn<8>(s + 3 * srcStride, 1, h_s);
             filter8_u8x8<coeffIdx>(h_s, h_offset, t_v_s[10]);
             v_s[10] = vget_low_s16(t_v_s[10]);
-            filter8_s16x4<coeffIdy>(v_s + 3, v_filter, v_offset, sum[3]);
+            filter8_s16x4_fast<coeffIdy>(v_s + 3, v_filter, v_offset, sum[3]);
             v_s[3] = v_s[7];
 
             res[0] = vqshrun_n_s16(vtbl2q_s32_s16(sum[0], sum[1], shr_tbl),
