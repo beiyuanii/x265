@@ -52,15 +52,6 @@ static const int8_t matmul_luma_filter[3][16] = {
     { 1, -5, 17, 58, -10, 4, -1, 0, 0, 1, -5, 17, 58, -10, 4, -1 }
 };
 
-static const uint8_t dot_prod_merge_block_tbl[48] = {
-    // Shift left and insert new last column in transposed 4x4 block.
-    1, 2, 3, 16, 5, 6, 7, 20, 9, 10, 11, 24, 13, 14, 15, 28,
-    // Shift left and insert two new columns in transposed 4x4 block.
-    2, 3, 16, 17, 6, 7, 20, 21, 10, 11, 24, 25, 14, 15, 28, 29,
-    // Shift left and insert three new columns in transposed 4x4 block.
-    3, 16, 17, 18, 7, 20, 21, 22, 11, 24, 25, 26, 15, 28, 29, 30
-};
-
 // This is to use with vtbl2q_s32_s16.
 // Extract the middle two bytes from each 32-bit element in a vector, using these byte
 // indices.
@@ -95,30 +86,28 @@ uint8x8_t inline filter8_8_pp_matmul(uint8x16_t samples, const int8x16_t filter,
 
 template<bool coeff2>
 int16x8_t inline filter8_8_ps_matmul(uint8x16_t samples, const int8x16_t filter,
-                                     const int16x8_t constant,
+                                     const int32x4_t offset,
                                      const uint8x16x2_t tbl)
 {
     // Permute input samples for 8x2 by 2x8 matrix multiply.
     uint8x16_t perm_s0 = vqtbl1q_u8(samples, tbl.val[0]);
     uint8x16_t perm_s1 = vqtbl1q_u8(samples, tbl.val[1]);
 
-    int32x4_t matmul_lo = vusmmlaq_s32(vdupq_n_s32(0), perm_s0, filter);
-    int32x4_t matmul_hi = vusmmlaq_s32(vdupq_n_s32(0), perm_s1, filter);
+    const int32x4_t matmul_lo = vusmmlaq_s32(offset, perm_s0, filter);
+    const int32x4_t matmul_hi = vusmmlaq_s32(offset, perm_s1, filter);
 
-    // Narrow and combine.
+    // Narrow and combine. The offset added by the matrix multiply has the same
+    // low 16 bits as the int16 offset added after narrowing.
     int16x8_t matmul = vcombine_s16(vmovn_s32(matmul_lo), vmovn_s32(matmul_hi));
 
-    int16x8_t offset_matmul = constant;
-
-    if (coeff2)
-    {
+    if (coeff2) {
         // Substract the source elements corresponding to filter tap value -1,
         // which weren't included in the initial matrix multiplication.
-        offset_matmul = vreinterpretq_s16_u16(
-            vsubw_u8(vreinterpretq_u16_s16(offset_matmul), vget_low_u8(samples)));
+        matmul = vreinterpretq_s16_u16(
+            vsubw_u8(vreinterpretq_u16_s16(matmul), vget_low_u8(samples)));
     }
 
-    return vaddq_s16(matmul, offset_matmul);
+    return matmul;
 }
 
 template<bool coeff2>
@@ -351,6 +340,7 @@ void inline interp8_horiz_ps_matmul(const uint8_t *src, intptr_t srcStride,
     const uint8x16x2_t tbl = vld1q_u8_x2(matmul_permute_tbl[coeffIdx >> 1]);
     const int8x16_t filter = vld1q_s8(matmul_luma_filter[coeffIdx - 1]);
     const int16x8_t c = vdupq_n_s16(offset);
+    const int32x4_t c32 = vdupq_n_s32(offset);
     int blkheight = height;
 
     src -= N_TAPS / 2 - 1;
@@ -372,16 +362,16 @@ void inline interp8_horiz_ps_matmul(const uint8_t *src, intptr_t srcStride,
                 load_u8x16xn<4>(src + col + 8, srcStride, s_hi);
 
                 int16x8_t d_lo[4];
-                d_lo[0] = filter8_8_ps_matmul<coeff2>(s_lo[0], filter, c, tbl);
-                d_lo[1] = filter8_8_ps_matmul<coeff2>(s_lo[1], filter, c, tbl);
-                d_lo[2] = filter8_8_ps_matmul<coeff2>(s_lo[2], filter, c, tbl);
-                d_lo[3] = filter8_8_ps_matmul<coeff2>(s_lo[3], filter, c, tbl);
+                d_lo[0] = filter8_8_ps_matmul<coeff2>(s_lo[0], filter, c32, tbl);
+                d_lo[1] = filter8_8_ps_matmul<coeff2>(s_lo[1], filter, c32, tbl);
+                d_lo[2] = filter8_8_ps_matmul<coeff2>(s_lo[2], filter, c32, tbl);
+                d_lo[3] = filter8_8_ps_matmul<coeff2>(s_lo[3], filter, c32, tbl);
 
                 int16x8_t d_hi[4];
-                d_hi[0] = filter8_8_ps_matmul<coeff2>(s_hi[0], filter, c, tbl);
-                d_hi[1] = filter8_8_ps_matmul<coeff2>(s_hi[1], filter, c, tbl);
-                d_hi[2] = filter8_8_ps_matmul<coeff2>(s_hi[2], filter, c, tbl);
-                d_hi[3] = filter8_8_ps_matmul<coeff2>(s_hi[3], filter, c, tbl);
+                d_hi[0] = filter8_8_ps_matmul<coeff2>(s_hi[0], filter, c32, tbl);
+                d_hi[1] = filter8_8_ps_matmul<coeff2>(s_hi[1], filter, c32, tbl);
+                d_hi[2] = filter8_8_ps_matmul<coeff2>(s_hi[2], filter, c32, tbl);
+                d_hi[3] = filter8_8_ps_matmul<coeff2>(s_hi[3], filter, c32, tbl);
 
                 store_s16x8xn<4>(dst + col + 0, dstStride, d_lo);
                 store_s16x8xn<4>(dst + col + 8, dstStride, d_hi);
@@ -395,10 +385,10 @@ void inline interp8_horiz_ps_matmul(const uint8_t *src, intptr_t srcStride,
                 load_u8x16xn<4>(src + col, srcStride, s);
 
                 int16x8_t d[4];
-                d[0] = filter8_8_ps_matmul<coeff2>(s[0], filter, c, tbl);
-                d[1] = filter8_8_ps_matmul<coeff2>(s[1], filter, c, tbl);
-                d[2] = filter8_8_ps_matmul<coeff2>(s[2], filter, c, tbl);
-                d[3] = filter8_8_ps_matmul<coeff2>(s[3], filter, c, tbl);
+                d[0] = filter8_8_ps_matmul<coeff2>(s[0], filter, c32, tbl);
+                d[1] = filter8_8_ps_matmul<coeff2>(s[1], filter, c32, tbl);
+                d[2] = filter8_8_ps_matmul<coeff2>(s[2], filter, c32, tbl);
+                d[3] = filter8_8_ps_matmul<coeff2>(s[3], filter, c32, tbl);
 
                 store_s16x8xn<4>(dst + col, dstStride, d);
             }
@@ -431,9 +421,9 @@ void inline interp8_horiz_ps_matmul(const uint8_t *src, intptr_t srcStride,
             load_u8x16xn<3>(src + col, srcStride, s);
 
             int16x8_t d[3];
-            d[0] = filter8_8_ps_matmul<coeff2>(s[0], filter, c, tbl);
-            d[1] = filter8_8_ps_matmul<coeff2>(s[1], filter, c, tbl);
-            d[2] = filter8_8_ps_matmul<coeff2>(s[2], filter, c, tbl);
+            d[0] = filter8_8_ps_matmul<coeff2>(s[0], filter, c32, tbl);
+            d[1] = filter8_8_ps_matmul<coeff2>(s[1], filter, c32, tbl);
+            d[2] = filter8_8_ps_matmul<coeff2>(s[2], filter, c32, tbl);
 
             store_s16x8xn<3>(dst + col, dstStride, d);
         }
@@ -561,205 +551,266 @@ void interp4_horiz_pp_i8mm(const uint8_t *src, intptr_t srcStride, uint8_t *dst,
     }
 }
 
+__attribute__((always_inline)) inline int16x8_t load_row(const uint8_t *src)
+{
+    return vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src)));
+}
+
+__attribute__((always_inline)) inline int16x8_t interp8_vert_row(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x8_t s4, const int16x8_t s5, const int16x8_t s6, const int16x8_t s7,
+    const int16x8_t filter)
+{
+    int16x8_t sum = vmulq_laneq_s16(s0, filter, 0);
+    sum = vmlaq_laneq_s16(sum, s1, filter, 1);
+    sum = vmlaq_laneq_s16(sum, s2, filter, 2);
+    sum = vmlaq_laneq_s16(sum, s3, filter, 3);
+    sum = vmlaq_laneq_s16(sum, s4, filter, 4);
+    sum = vmlaq_laneq_s16(sum, s5, filter, 5);
+    sum = vmlaq_laneq_s16(sum, s6, filter, 6);
+    sum = vmlaq_laneq_s16(sum, s7, filter, 7);
+    return sum;
+}
+
+template<bool store4>
+__attribute__((always_inline)) inline void interp8_vert_pp_store(
+    uint8_t *dst, const int16x8_t acc)
+{
+    const uint8x8_t res = vqrshrun_n_s16(acc, IF_FILTER_PREC);
+    if (store4) {
+        vst1_lane_u32((uint32_t *)dst, vreinterpret_u32_u8(res), 0);
+    } else {
+        vst1_u8(dst, res);
+    }
+}
+
+template<bool store4>
+__attribute__((always_inline)) inline void interp8_vert_ps_store(
+    int16_t *dst, const int16x8_t acc, const int16x8_t c)
+{
+    const int16x8_t res = vaddq_s16(acc, c);
+    if (store4) {
+        vst1_s16(dst, vget_low_s16(res));
+    } else {
+        vst1q_s16(dst, res);
+    }
+}
+
+template<int height, bool store4>
+__attribute__((always_inline)) inline void interp8_vert_pp_strip(
+    const uint8_t *src, intptr_t srcStride, uint8_t *dst, intptr_t dstStride,
+    const int16x8_t filter)
+{
+    uint8x8_t in[7];
+    load_u8x8xn<7>(src, srcStride, in);
+    src += 7 * srcStride;
+
+    int16x8_t s0 = vreinterpretq_s16_u16(vmovl_u8(in[0]));
+    int16x8_t s1 = vreinterpretq_s16_u16(vmovl_u8(in[1]));
+    int16x8_t s2 = vreinterpretq_s16_u16(vmovl_u8(in[2]));
+    int16x8_t s3 = vreinterpretq_s16_u16(vmovl_u8(in[3]));
+    int16x8_t s4 = vreinterpretq_s16_u16(vmovl_u8(in[4]));
+    int16x8_t s5 = vreinterpretq_s16_u16(vmovl_u8(in[5]));
+    int16x8_t s6 = vreinterpretq_s16_u16(vmovl_u8(in[6]));
+
+    for (int row = 0; row + 8 <= height; row += 8) {
+        const int16x8_t s7 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc0 = interp8_vert_row(
+            s0, s1, s2, s3, s4, s5, s6, s7, filter);
+        interp8_vert_pp_store<store4>(dst, acc0);
+        dst += dstStride;
+        s0 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc1 = interp8_vert_row(
+            s1, s2, s3, s4, s5, s6, s7, s0, filter);
+        interp8_vert_pp_store<store4>(dst, acc1);
+        dst += dstStride;
+        s1 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc2 = interp8_vert_row(
+            s2, s3, s4, s5, s6, s7, s0, s1, filter);
+        interp8_vert_pp_store<store4>(dst, acc2);
+        dst += dstStride;
+        s2 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc3 = interp8_vert_row(
+            s3, s4, s5, s6, s7, s0, s1, s2, filter);
+        interp8_vert_pp_store<store4>(dst, acc3);
+        dst += dstStride;
+        s3 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc4 = interp8_vert_row(
+            s4, s5, s6, s7, s0, s1, s2, s3, filter);
+        interp8_vert_pp_store<store4>(dst, acc4);
+        dst += dstStride;
+        s4 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc5 = interp8_vert_row(
+            s5, s6, s7, s0, s1, s2, s3, s4, filter);
+        interp8_vert_pp_store<store4>(dst, acc5);
+        dst += dstStride;
+        s5 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc6 = interp8_vert_row(
+            s6, s7, s0, s1, s2, s3, s4, s5, filter);
+        interp8_vert_pp_store<store4>(dst, acc6);
+        dst += dstStride;
+        s6 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc7 = interp8_vert_row(
+            s7, s0, s1, s2, s3, s4, s5, s6, filter);
+        interp8_vert_pp_store<store4>(dst, acc7);
+        dst += dstStride;
+    }
+
+    if (height % 8 != 0) {
+        const int16x8_t s7 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc0 = interp8_vert_row(
+            s0, s1, s2, s3, s4, s5, s6, s7, filter);
+        interp8_vert_pp_store<store4>(dst, acc0);
+        dst += dstStride;
+        s0 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc1 = interp8_vert_row(
+            s1, s2, s3, s4, s5, s6, s7, s0, filter);
+        interp8_vert_pp_store<store4>(dst, acc1);
+        dst += dstStride;
+        s1 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc2 = interp8_vert_row(
+            s2, s3, s4, s5, s6, s7, s0, s1, filter);
+        interp8_vert_pp_store<store4>(dst, acc2);
+        dst += dstStride;
+        s2 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc3 = interp8_vert_row(
+            s3, s4, s5, s6, s7, s0, s1, s2, filter);
+        interp8_vert_pp_store<store4>(dst, acc3);
+        dst += dstStride;
+    }
+}
+
+template<int height, bool store4>
+__attribute__((always_inline)) inline void interp8_vert_ps_strip(
+    const uint8_t *src, intptr_t srcStride, int16_t *dst, intptr_t dstStride,
+    const int16x8_t filter, const int16x8_t c)
+{
+    uint8x8_t in[7];
+    load_u8x8xn<7>(src, srcStride, in);
+    src += 7 * srcStride;
+
+    int16x8_t s0 = vreinterpretq_s16_u16(vmovl_u8(in[0]));
+    int16x8_t s1 = vreinterpretq_s16_u16(vmovl_u8(in[1]));
+    int16x8_t s2 = vreinterpretq_s16_u16(vmovl_u8(in[2]));
+    int16x8_t s3 = vreinterpretq_s16_u16(vmovl_u8(in[3]));
+    int16x8_t s4 = vreinterpretq_s16_u16(vmovl_u8(in[4]));
+    int16x8_t s5 = vreinterpretq_s16_u16(vmovl_u8(in[5]));
+    int16x8_t s6 = vreinterpretq_s16_u16(vmovl_u8(in[6]));
+
+    for (int row = 0; row + 8 <= height; row += 8) {
+        const int16x8_t s7 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc0 = interp8_vert_row(
+            s0, s1, s2, s3, s4, s5, s6, s7, filter);
+        interp8_vert_ps_store<store4>(dst, acc0, c);
+        dst += dstStride;
+        s0 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc1 = interp8_vert_row(
+            s1, s2, s3, s4, s5, s6, s7, s0, filter);
+        interp8_vert_ps_store<store4>(dst, acc1, c);
+        dst += dstStride;
+        s1 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc2 = interp8_vert_row(
+            s2, s3, s4, s5, s6, s7, s0, s1, filter);
+        interp8_vert_ps_store<store4>(dst, acc2, c);
+        dst += dstStride;
+        s2 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc3 = interp8_vert_row(
+            s3, s4, s5, s6, s7, s0, s1, s2, filter);
+        interp8_vert_ps_store<store4>(dst, acc3, c);
+        dst += dstStride;
+        s3 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc4 = interp8_vert_row(
+            s4, s5, s6, s7, s0, s1, s2, s3, filter);
+        interp8_vert_ps_store<store4>(dst, acc4, c);
+        dst += dstStride;
+        s4 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc5 = interp8_vert_row(
+            s5, s6, s7, s0, s1, s2, s3, s4, filter);
+        interp8_vert_ps_store<store4>(dst, acc5, c);
+        dst += dstStride;
+        s5 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc6 = interp8_vert_row(
+            s6, s7, s0, s1, s2, s3, s4, s5, filter);
+        interp8_vert_ps_store<store4>(dst, acc6, c);
+        dst += dstStride;
+        s6 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc7 = interp8_vert_row(
+            s7, s0, s1, s2, s3, s4, s5, s6, filter);
+        interp8_vert_ps_store<store4>(dst, acc7, c);
+        dst += dstStride;
+    }
+
+    if (height % 8 != 0) {
+        const int16x8_t s7 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc0 = interp8_vert_row(
+            s0, s1, s2, s3, s4, s5, s6, s7, filter);
+        interp8_vert_ps_store<store4>(dst, acc0, c);
+        dst += dstStride;
+        s0 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc1 = interp8_vert_row(
+            s1, s2, s3, s4, s5, s6, s7, s0, filter);
+        interp8_vert_ps_store<store4>(dst, acc1, c);
+        dst += dstStride;
+        s1 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc2 = interp8_vert_row(
+            s2, s3, s4, s5, s6, s7, s0, s1, filter);
+        interp8_vert_ps_store<store4>(dst, acc2, c);
+        dst += dstStride;
+        s2 = load_row(src);
+        src += srcStride;
+        const int16x8_t acc3 = interp8_vert_row(
+            s3, s4, s5, s6, s7, s0, s1, s2, filter);
+        interp8_vert_ps_store<store4>(dst, acc3, c);
+        dst += dstStride;
+    }
+}
+
 template<int width, int height>
 void interp8_vert_ps_i8mm(const uint8_t *src, intptr_t srcStride, int16_t *dst,
                           intptr_t dstStride, int coeffIdx)
 {
     const int offset = (unsigned)-IF_INTERNAL_OFFS;
-
     const int N_TAPS = 8;
+
     src -= (N_TAPS / 2 - 1) * srcStride;
 
-    const uint8x16x3_t merge_block_tbl = vld1q_u8_x3(dot_prod_merge_block_tbl);
-    const int8x8_t filter = vmovn_s16(vld1q_s16(g_lumaFilter[coeffIdx]));
-
+    const int16x8_t filter = vld1q_s16(g_lumaFilter[coeffIdx]);
     const int16x8_t c = vdupq_n_s16(offset);
 
-    if (width % 8 != 0)
-    {
-        uint8x8_t s[11];
-        uint8x16x2_t samples_tbl;
-        uint8x16_t s_lo[8];
-        uint8x16_t s_hi[8];
-        const uint8_t *src_ptr = src;
-        int16_t *dst_ptr = dst;
-
-        if (width == 12)
-        {
-            load_u8x8xn<7>(src_ptr, srcStride, s);
-
-            s[7] = vdup_n_u8(0);
-            s[8] = vdup_n_u8(0);
-            s[9] = vdup_n_u8(0);
-
-            transpose_concat_8x4(s + 0, s_lo[0], s_hi[0]);
-            transpose_concat_8x4(s + 1, s_lo[1], s_hi[1]);
-            transpose_concat_8x4(s + 2, s_lo[2], s_hi[2]);
-            transpose_concat_8x4(s + 3, s_lo[3], s_hi[3]);
-            transpose_concat_8x4(s + 4, s_lo[4], s_hi[4]);
-            transpose_concat_8x4(s + 5, s_lo[5], s_hi[5]);
-            transpose_concat_8x4(s + 6, s_lo[6], s_hi[6]);
-
-            src_ptr += 7 * srcStride;
-
-            for (int row = 0; row < height; row += 4)
-            {
-                load_u8x8xn<4>(src_ptr, srcStride, s + 7);
-
-                transpose_concat_8x4(s + 7, s_lo[7], s_hi[7]);
-
-                // Merge new data into block from previous iteration.
-                samples_tbl.val[0] = s_lo[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_lo[7]; // rows 7, 8, 9, 10
-                s_lo[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_lo[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_lo[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-                samples_tbl.val[0] = s_hi[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_hi[7]; // rows 7, 8, 9, 10
-                s_hi[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_hi[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_hi[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-
-                int16x8_t d[4];
-                d[0] = filter8_8_ps_partial(s_lo[0], s_hi[0], s_lo[4], s_hi[4],
-                                            c, filter);
-                d[1] = filter8_8_ps_partial(s_lo[1], s_hi[1], s_lo[5], s_hi[5],
-                                            c, filter);
-                d[2] = filter8_8_ps_partial(s_lo[2], s_hi[2], s_lo[6], s_hi[6],
-                                            c, filter);
-                d[3] = filter8_8_ps_partial(s_lo[3], s_hi[3], s_lo[7], s_hi[7],
-                                            c, filter);
-
-                store_s16x8xn<4>(dst_ptr, dstStride, d);
-
-                s_lo[0] = s_lo[4];
-                s_lo[1] = s_lo[5];
-                s_lo[2] = s_lo[6];
-                s_lo[3] = s_lo[7];
-                s_hi[0] = s_hi[4];
-                s_hi[1] = s_hi[5];
-                s_hi[2] = s_hi[6];
-                s_hi[3] = s_hi[7];
-
-                src_ptr += 4 * srcStride;
-                dst_ptr += 4 * dstStride;
-            }
-
-            src_ptr = src + 8;
-            dst_ptr = dst + 8;
+    if (width % 8 != 0) {
+        int col = 0;
+        if (width == 12) {
+            interp8_vert_ps_strip<height, false>(src, srcStride, dst, dstStride, filter, c);
+            col = 8;
         }
-
-        load_u8x8xn<7>(src_ptr, srcStride, s);
-
-        s[7] = vdup_n_u8(0);
-        s[8] = vdup_n_u8(0);
-        s[9] = vdup_n_u8(0);
-
-        transpose_concat_4x4(s + 0, s_lo[0]);
-        transpose_concat_4x4(s + 1, s_lo[1]);
-        transpose_concat_4x4(s + 2, s_lo[2]);
-        transpose_concat_4x4(s + 3, s_lo[3]);
-        transpose_concat_4x4(s + 4, s_lo[4]);
-        transpose_concat_4x4(s + 5, s_lo[5]);
-        transpose_concat_4x4(s + 6, s_lo[6]);
-
-        src_ptr += 7 * srcStride;
-
-        for (int row = 0; row < height; row += 4)
-        {
-            load_u8x8xn<4>(src_ptr, srcStride, s + 7);
-
-            transpose_concat_4x4(s + 7, s_lo[7]);
-
-            // Merge new data into block from previous iteration.
-            samples_tbl.val[0] = s_lo[3]; // rows 3, 4, 5, 6
-            samples_tbl.val[1] = s_lo[7]; // rows 7, 8, 9, 10
-            s_lo[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-            s_lo[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-            s_lo[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-
-            int16x4_t d[4];
-            d[0] = filter8_4_ps_partial(s_lo[0], s_lo[4], c, filter);
-            d[1] = filter8_4_ps_partial(s_lo[1], s_lo[5], c, filter);
-            d[2] = filter8_4_ps_partial(s_lo[2], s_lo[6], c, filter);
-            d[3] = filter8_4_ps_partial(s_lo[3], s_lo[7], c, filter);
-
-            store_s16x4xn<4>(dst_ptr, dstStride, d);
-
-            s_lo[0] = s_lo[4];
-            s_lo[1] = s_lo[5];
-            s_lo[2] = s_lo[6];
-            s_lo[3] = s_lo[7];
-
-            src_ptr += 4 * srcStride;
-            dst_ptr += 4 * dstStride;
-        }
-    }
-    else
-    {
-        for (int col = 0; col < width; col += 8)
-        {
-            const uint8_t *src_ptr = src + col;
-            int16_t *dst_ptr = dst + col;
-            uint8x8_t s[11];
-            uint8x16x2_t samples_tbl;
-            uint8x16_t s_lo[8];
-            uint8x16_t s_hi[8];
-
-            load_u8x8xn<7>(src_ptr, srcStride, s);
-
-            transpose_concat_8x4(s + 0, s_lo[0], s_hi[0]);
-            transpose_concat_8x4(s + 1, s_lo[1], s_hi[1]);
-            transpose_concat_8x4(s + 2, s_lo[2], s_hi[2]);
-            transpose_concat_8x4(s + 3, s_lo[3], s_hi[3]);
-            transpose_concat_8x4(s + 4, s_lo[4], s_hi[4]);
-            transpose_concat_8x4(s + 5, s_lo[5], s_hi[5]);
-            transpose_concat_8x4(s + 6, s_lo[6], s_hi[6]);
-
-            src_ptr += 7 * srcStride;
-
-            for (int row = 0; row < height; row += 4)
-            {
-                load_u8x8xn<4>(src_ptr, srcStride, s + 7);
-
-                transpose_concat_8x4(s + 7, s_lo[7], s_hi[7]);
-
-                // Merge new data into block from previous iteration.
-                samples_tbl.val[0] = s_lo[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_lo[7]; // rows 7, 8, 9, 10
-                s_lo[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_lo[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_lo[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-                samples_tbl.val[0] = s_hi[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_hi[7]; // rows 7, 8, 9, 10
-                s_hi[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_hi[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_hi[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-
-                int16x8_t d[4];
-                d[0] = filter8_8_ps_partial(s_lo[0], s_hi[0], s_lo[4], s_hi[4],
-                                            c, filter);
-                d[1] = filter8_8_ps_partial(s_lo[1], s_hi[1], s_lo[5], s_hi[5],
-                                            c, filter);
-                d[2] = filter8_8_ps_partial(s_lo[2], s_hi[2], s_lo[6], s_hi[6],
-                                            c, filter);
-                d[3] = filter8_8_ps_partial(s_lo[3], s_hi[3], s_lo[7], s_hi[7],
-                                            c, filter);
-
-                store_s16x8xn<4>(dst_ptr, dstStride, d);
-
-                s_lo[0] = s_lo[4];
-                s_lo[1] = s_lo[5];
-                s_lo[2] = s_lo[6];
-                s_lo[3] = s_lo[7];
-                s_hi[0] = s_hi[4];
-                s_hi[1] = s_hi[5];
-                s_hi[2] = s_hi[6];
-                s_hi[3] = s_hi[7];
-
-                src_ptr += 4 * srcStride;
-                dst_ptr += 4 * dstStride;
-            }
+        interp8_vert_ps_strip<height, true>(src + col, srcStride, dst + col, dstStride, filter, c);
+    } else {
+        for (int col = 0; col < width; col += 8) {
+            interp8_vert_ps_strip<height, false>(src + col, srcStride, dst + col, dstStride,
+                                                 filter, c);
         }
     }
 }
@@ -772,194 +823,19 @@ void interp8_vert_pp_i8mm(const uint8_t *src, intptr_t srcStride, uint8_t *dst,
 
     src -= (N_TAPS / 2 - 1) * srcStride;
 
-    const uint8x16x3_t merge_block_tbl = vld1q_u8_x3(dot_prod_merge_block_tbl);
-    const int8x8_t filter = vmovn_s16(vld1q_s16(g_lumaFilter[coeffIdx]));
+    const int16x8_t filter = vld1q_s16(g_lumaFilter[coeffIdx]);
 
-    if (width % 8 != 0)
-    {
-        uint8x8_t s[11];
-        uint8x16x2_t samples_tbl;
-        uint8x16_t s_lo[8];
-        uint8x16_t s_hi[8];
-        const uint8_t *src_ptr = src;
-        uint8_t *dst_ptr = dst;
-
-        if (width == 12)
-        {
-            load_u8x8xn<7>(src_ptr, srcStride, s);
-
-            s[7] = vdup_n_u8(0);
-            s[8] = vdup_n_u8(0);
-            s[9] = vdup_n_u8(0);
-
-            transpose_concat_8x4(s + 0, s_lo[0], s_hi[0]);
-            transpose_concat_8x4(s + 1, s_lo[1], s_hi[1]);
-            transpose_concat_8x4(s + 2, s_lo[2], s_hi[2]);
-            transpose_concat_8x4(s + 3, s_lo[3], s_hi[3]);
-            transpose_concat_8x4(s + 4, s_lo[4], s_hi[4]);
-            transpose_concat_8x4(s + 5, s_lo[5], s_hi[5]);
-            transpose_concat_8x4(s + 6, s_lo[6], s_hi[6]);
-
-            src_ptr += 7 * srcStride;
-
-            for (int row = 0; row < height; row += 4)
-            {
-                load_u8x8xn<4>(src_ptr, srcStride, s + 7);
-
-                transpose_concat_8x4(s + 7, s_lo[7], s_hi[7]);
-
-                // Merge new data into block from previous iteration.
-                samples_tbl.val[0] = s_lo[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_lo[7]; // rows 7, 8, 9, 10
-                s_lo[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_lo[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_lo[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-                samples_tbl.val[0] = s_hi[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_hi[7]; // rows 7, 8, 9, 10
-                s_hi[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_hi[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_hi[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-
-                uint8x8_t d[4];
-                d[0] = filter8_8_pp_partial(s_lo[0], s_hi[0], s_lo[4], s_hi[4],
-                                            filter);
-                d[1] = filter8_8_pp_partial(s_lo[1], s_hi[1], s_lo[5], s_hi[5],
-                                            filter);
-                d[2] = filter8_8_pp_partial(s_lo[2], s_hi[2], s_lo[6], s_hi[6],
-                                            filter);
-                d[3] = filter8_8_pp_partial(s_lo[3], s_hi[3], s_lo[7], s_hi[7],
-                                            filter);
-
-                store_u8x8xn<4>(dst_ptr, dstStride, d);
-
-                s_lo[0] = s_lo[4];
-                s_lo[1] = s_lo[5];
-                s_lo[2] = s_lo[6];
-                s_lo[3] = s_lo[7];
-                s_hi[0] = s_hi[4];
-                s_hi[1] = s_hi[5];
-                s_hi[2] = s_hi[6];
-                s_hi[3] = s_hi[7];
-
-                src_ptr += 4 * srcStride;
-                dst_ptr += 4 * dstStride;
-            }
-
-            src_ptr = src + 8;
-            dst_ptr = dst + 8;
+    if (width % 8 != 0) {
+        int col = 0;
+        if (width == 12) {
+            interp8_vert_pp_strip<height, false>(src, srcStride, dst, dstStride, filter);
+            col = 8;
         }
-
-        load_u8x8xn<7>(src_ptr, srcStride, s);
-
-        s[7] = vdup_n_u8(0);
-        s[8] = vdup_n_u8(0);
-        s[9] = vdup_n_u8(0);
-
-        transpose_concat_4x4(s + 0, s_lo[0]);
-        transpose_concat_4x4(s + 1, s_lo[1]);
-        transpose_concat_4x4(s + 2, s_lo[2]);
-        transpose_concat_4x4(s + 3, s_lo[3]);
-        transpose_concat_4x4(s + 4, s_lo[4]);
-        transpose_concat_4x4(s + 5, s_lo[5]);
-        transpose_concat_4x4(s + 6, s_lo[6]);
-
-        src_ptr += 7 * srcStride;
-
-        for (int row = 0; row < height; row += 4)
-        {
-            load_u8x8xn<4>(src_ptr, srcStride, s + 7);
-
-            transpose_concat_4x4(s + 7, s_lo[7]);
-
-            // Merge new data into block from previous iteration.
-            samples_tbl.val[0] = s_lo[3]; // rows 3, 4, 5, 6
-            samples_tbl.val[1] = s_lo[7]; // rows 7, 8, 9, 10
-            s_lo[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-            s_lo[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-            s_lo[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-
-            uint8x8_t d[2];
-            d[0] = filter8_8_pp_partial(s_lo[0], s_lo[1], s_lo[4], s_lo[5],
-                                        filter);
-            d[1] = filter8_8_pp_partial(s_lo[2], s_lo[3], s_lo[6], s_lo[7],
-                                        filter);
-
-            store_u8x4_strided_xN<4>(dst_ptr, dstStride, d);
-
-            s_lo[0] = s_lo[4];
-            s_lo[1] = s_lo[5];
-            s_lo[2] = s_lo[6];
-            s_lo[3] = s_lo[7];
-
-            src_ptr += 4 * srcStride;
-            dst_ptr += 4 * dstStride;
-        }
-    }
-    else
-    {
-        for (int col = 0; col < width; col += 8)
-        {
-            const uint8_t *src_ptr = src + col;
-            uint8_t *dst_ptr = dst + col;
-            uint8x8_t s[11];
-            uint8x16x2_t samples_tbl;
-            uint8x16_t s_lo[8];
-            uint8x16_t s_hi[8];
-
-            load_u8x8xn<7>(src_ptr, srcStride, s);
-
-            transpose_concat_8x4(s + 0, s_lo[0], s_hi[0]);
-            transpose_concat_8x4(s + 1, s_lo[1], s_hi[1]);
-            transpose_concat_8x4(s + 2, s_lo[2], s_hi[2]);
-            transpose_concat_8x4(s + 3, s_lo[3], s_hi[3]);
-            transpose_concat_8x4(s + 4, s_lo[4], s_hi[4]);
-            transpose_concat_8x4(s + 5, s_lo[5], s_hi[5]);
-            transpose_concat_8x4(s + 6, s_lo[6], s_hi[6]);
-
-            src_ptr += 7 * srcStride;
-
-            for (int row = 0; row < height; row += 4)
-            {
-                load_u8x8xn<4>(src_ptr, srcStride, s + 7);
-
-                transpose_concat_8x4(s + 7, s_lo[7], s_hi[7]);
-
-                // Merge new data into block from previous iteration.
-                samples_tbl.val[0] = s_lo[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_lo[7]; // rows 7, 8, 9, 10
-                s_lo[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_lo[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_lo[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-                samples_tbl.val[0] = s_hi[3]; // rows 3, 4, 5, 6
-                samples_tbl.val[1] = s_hi[7]; // rows 7, 8, 9, 10
-                s_hi[4] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[0]);
-                s_hi[5] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[1]);
-                s_hi[6] = vqtbl2q_u8(samples_tbl, merge_block_tbl.val[2]);
-
-                uint8x8_t d[4];
-                d[0] = filter8_8_pp_partial(s_lo[0], s_hi[0], s_lo[4], s_hi[4],
-                                            filter);
-                d[1] = filter8_8_pp_partial(s_lo[1], s_hi[1], s_lo[5], s_hi[5],
-                                            filter);
-                d[2] = filter8_8_pp_partial(s_lo[2], s_hi[2], s_lo[6], s_hi[6],
-                                            filter);
-                d[3] = filter8_8_pp_partial(s_lo[3], s_hi[3], s_lo[7], s_hi[7],
-                                            filter);
-
-                store_u8x8xn<4>(dst_ptr, dstStride, d);
-
-                s_lo[0] = s_lo[4];
-                s_lo[1] = s_lo[5];
-                s_lo[2] = s_lo[6];
-                s_lo[3] = s_lo[7];
-                s_hi[0] = s_hi[4];
-                s_hi[1] = s_hi[5];
-                s_hi[2] = s_hi[6];
-                s_hi[3] = s_hi[7];
-
-                src_ptr += 4 * srcStride;
-                dst_ptr += 4 * dstStride;
-            }
+        interp8_vert_pp_strip<height, true>(src + col, srcStride, dst + col, dstStride, filter);
+    } else {
+        for (int col = 0; col < width; col += 8) {
+            interp8_vert_pp_strip<height, false>(src + col, srcStride, dst + col, dstStride,
+                                                 filter);
         }
     }
 }
@@ -976,6 +852,7 @@ void interp8_hv_pp_i8mm(const pixel *src, intptr_t srcStride, pixel *dst,
     const int8x16_t h_filter = vld1q_s8(matmul_luma_filter[coeffIdx - 1]);
     const int16x8_t v_filter = vld1q_s16(X265_NS::g_lumaFilter[coeffIdy]);
     const int16x8_t h_offset = vdupq_n_s16((int16_t)-IF_INTERNAL_OFFS);
+    const int32x4_t h_offset32 = vdupq_n_s32((int16_t)-IF_INTERNAL_OFFS);
     const int32x4_t v_offset = vdupq_n_s32((1 << (v_shift - 1)) +
                                            (IF_INTERNAL_OFFS << IF_FILTER_PREC));
     const uint8x16_t shr_tbl = vld1q_u8(vert_shr_tbl);
@@ -992,39 +869,39 @@ void interp8_hv_pp_i8mm(const pixel *src, intptr_t srcStride, pixel *dst,
         int16x8_t v_s0[11], v_s1[11];
 
         h_s0[0] = vld1q_u8(s + 0 * srcStride + 0);
-        v_s0[0] = filter8_8_ps_matmul<coeff2>(h_s0[0], h_filter, h_offset, tbl);
+        v_s0[0] = filter8_8_ps_matmul<coeff2>(h_s0[0], h_filter, h_offset32, tbl);
         h_s1[0] = vld1q_u8(s + 0 * srcStride + 8);
-        v_s1[0] = filter8_8_ps_matmul<coeff2>(h_s1[0], h_filter, h_offset, tbl);
+        v_s1[0] = filter8_8_ps_matmul<coeff2>(h_s1[0], h_filter, h_offset32, tbl);
 
         h_s0[1] = vld1q_u8(s + 1 * srcStride + 0);
-        v_s0[1] = filter8_8_ps_matmul<coeff2>(h_s0[1], h_filter, h_offset, tbl);
+        v_s0[1] = filter8_8_ps_matmul<coeff2>(h_s0[1], h_filter, h_offset32, tbl);
         h_s1[1] = vld1q_u8(s + 1 * srcStride + 8);
-        v_s1[1] = filter8_8_ps_matmul<coeff2>(h_s1[1], h_filter, h_offset, tbl);
+        v_s1[1] = filter8_8_ps_matmul<coeff2>(h_s1[1], h_filter, h_offset32, tbl);
 
         h_s0[2] = vld1q_u8(s + 2 * srcStride + 0);
-        v_s0[2] = filter8_8_ps_matmul<coeff2>(h_s0[2], h_filter, h_offset, tbl);
+        v_s0[2] = filter8_8_ps_matmul<coeff2>(h_s0[2], h_filter, h_offset32, tbl);
         h_s1[2] = vld1q_u8(s + 2 * srcStride + 8);
-        v_s1[2] = filter8_8_ps_matmul<coeff2>(h_s1[2], h_filter, h_offset, tbl);
+        v_s1[2] = filter8_8_ps_matmul<coeff2>(h_s1[2], h_filter, h_offset32, tbl);
 
         h_s0[3] = vld1q_u8(s + 3 * srcStride + 0);
-        v_s0[3] = filter8_8_ps_matmul<coeff2>(h_s0[3], h_filter, h_offset, tbl);
+        v_s0[3] = filter8_8_ps_matmul<coeff2>(h_s0[3], h_filter, h_offset32, tbl);
         h_s1[3] = vld1q_u8(s + 3 * srcStride + 8);
-        v_s1[3] = filter8_8_ps_matmul<coeff2>(h_s1[3], h_filter, h_offset, tbl);
+        v_s1[3] = filter8_8_ps_matmul<coeff2>(h_s1[3], h_filter, h_offset32, tbl);
 
         h_s0[4] = vld1q_u8(s + 4 * srcStride + 0);
-        v_s0[4] = filter8_8_ps_matmul<coeff2>(h_s0[4], h_filter, h_offset, tbl);
+        v_s0[4] = filter8_8_ps_matmul<coeff2>(h_s0[4], h_filter, h_offset32, tbl);
         h_s1[4] = vld1q_u8(s + 4 * srcStride + 8);
-        v_s1[4] = filter8_8_ps_matmul<coeff2>(h_s1[4], h_filter, h_offset, tbl);
+        v_s1[4] = filter8_8_ps_matmul<coeff2>(h_s1[4], h_filter, h_offset32, tbl);
 
         h_s0[5] = vld1q_u8(s + 5 * srcStride + 0);
-        v_s0[5] = filter8_8_ps_matmul<coeff2>(h_s0[5], h_filter, h_offset, tbl);
+        v_s0[5] = filter8_8_ps_matmul<coeff2>(h_s0[5], h_filter, h_offset32, tbl);
         h_s1[5] = vld1q_u8(s + 5 * srcStride + 8);
-        v_s1[5] = filter8_8_ps_matmul<coeff2>(h_s1[5], h_filter, h_offset, tbl);
+        v_s1[5] = filter8_8_ps_matmul<coeff2>(h_s1[5], h_filter, h_offset32, tbl);
 
         h_s0[6] = vld1q_u8(s + 6 * srcStride + 0);
-        v_s0[6] = filter8_8_ps_matmul<coeff2>(h_s0[6], h_filter, h_offset, tbl);
+        v_s0[6] = filter8_8_ps_matmul<coeff2>(h_s0[6], h_filter, h_offset32, tbl);
         h_s1[6] = vld1q_u8(s + 6 * srcStride + 8);
-        v_s1[6] = filter8_8_ps_matmul<coeff2>(h_s1[6], h_filter, h_offset, tbl);
+        v_s1[6] = filter8_8_ps_matmul<coeff2>(h_s1[6], h_filter, h_offset32, tbl);
 
         s += 7 * srcStride;
 
@@ -1034,56 +911,56 @@ void interp8_hv_pp_i8mm(const pixel *src, intptr_t srcStride, pixel *dst,
             int32x4_t sum_lo[8], sum_hi[8];
 
             h_s0[7] = vld1q_u8(s + 0 * srcStride + 0);
-            v_s0[7] = filter8_8_ps_matmul<coeff2>(h_s0[7], h_filter, h_offset, tbl);
+            v_s0[7] = filter8_8_ps_matmul<coeff2>(h_s0[7], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s0 + 0, v_filter, v_offset, sum_lo[0], sum_hi[0]);
             v_s0[0] = v_s0[4];
             res_lo[0] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[0], sum_hi[0], shr_tbl),
                                       v_shift_offset);
 
             h_s1[7] = vld1q_u8(s + 0 * srcStride + 8);
-            v_s1[7] = filter8_8_ps_matmul<coeff2>(h_s1[7], h_filter, h_offset, tbl);
+            v_s1[7] = filter8_8_ps_matmul<coeff2>(h_s1[7], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s1 + 0, v_filter, v_offset, sum_lo[1], sum_hi[1]);
             v_s1[0] = v_s1[4];
             res_hi[0] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[1], sum_hi[1], shr_tbl),
                                       v_shift_offset);
 
             h_s0[8] = vld1q_u8(s + 1 * srcStride + 0);
-            v_s0[8] = filter8_8_ps_matmul<coeff2>(h_s0[8], h_filter, h_offset, tbl);
+            v_s0[8] = filter8_8_ps_matmul<coeff2>(h_s0[8], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s0 + 1, v_filter, v_offset, sum_lo[2], sum_hi[2]);
             v_s0[1] = v_s0[5];
             res_lo[1] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[2], sum_hi[2], shr_tbl),
                                       v_shift_offset);
 
             h_s1[8] = vld1q_u8(s + 1 * srcStride + 8);
-            v_s1[8] = filter8_8_ps_matmul<coeff2>(h_s1[8], h_filter, h_offset, tbl);
+            v_s1[8] = filter8_8_ps_matmul<coeff2>(h_s1[8], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s1 + 1, v_filter, v_offset, sum_lo[3], sum_hi[3]);
             v_s1[1] = v_s1[5];
             res_hi[1] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[3], sum_hi[3], shr_tbl),
                                       v_shift_offset);
 
             h_s0[9] = vld1q_u8(s + 2 * srcStride + 0);
-            v_s0[9] = filter8_8_ps_matmul<coeff2>(h_s0[9], h_filter, h_offset, tbl);
+            v_s0[9] = filter8_8_ps_matmul<coeff2>(h_s0[9], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s0 + 2, v_filter, v_offset, sum_lo[4], sum_hi[4]);
             v_s0[2] = v_s0[6];
             res_lo[2] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[4], sum_hi[4], shr_tbl),
                                       v_shift_offset);
 
             h_s1[9] = vld1q_u8(s + 2 * srcStride + 8);
-            v_s1[9] = filter8_8_ps_matmul<coeff2>(h_s1[9], h_filter, h_offset, tbl);
+            v_s1[9] = filter8_8_ps_matmul<coeff2>(h_s1[9], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s1 + 2, v_filter, v_offset, sum_lo[5], sum_hi[5]);
             v_s1[2] = v_s1[6];
             res_hi[2] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[5], sum_hi[5], shr_tbl),
                                       v_shift_offset);
 
             h_s0[10] = vld1q_u8(s + 3 * srcStride + 0);
-            v_s0[10] = filter8_8_ps_matmul<coeff2>(h_s0[10], h_filter, h_offset, tbl);
+            v_s0[10] = filter8_8_ps_matmul<coeff2>(h_s0[10], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s0 + 3, v_filter, v_offset, sum_lo[6], sum_hi[6]);
             v_s0[3] = v_s0[7];
             res_lo[3] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[6], sum_hi[6], shr_tbl),
                                       v_shift_offset);
 
             h_s1[10] = vld1q_u8(s + 3 * srcStride + 8);
-            v_s1[10] = filter8_8_ps_matmul<coeff2>(h_s1[10], h_filter, h_offset, tbl);
+            v_s1[10] = filter8_8_ps_matmul<coeff2>(h_s1[10], h_filter, h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s1 + 3, v_filter, v_offset, sum_lo[7], sum_hi[7]);
             v_s1[3] = v_s1[7];
             res_hi[3] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[7], sum_hi[7], shr_tbl),
@@ -1116,19 +993,19 @@ void interp8_hv_pp_i8mm(const pixel *src, intptr_t srcStride, pixel *dst,
 
         int16x8_t v_s[11];
         v_s[0] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 0 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
         v_s[1] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 1 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
         v_s[2] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 2 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
         v_s[3] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 3 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
         v_s[4] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 4 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
         v_s[5] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 5 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
         v_s[6] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 6 * srcStride), h_filter,
-                                             h_offset, tbl);
+                                             h_offset32, tbl);
 
         s += 7 * srcStride;
 
@@ -1138,28 +1015,28 @@ void interp8_hv_pp_i8mm(const pixel *src, intptr_t srcStride, pixel *dst,
             int32x4_t sum_lo[4], sum_hi[4];
 
             v_s[7] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 0 * srcStride), h_filter,
-                                                 h_offset, tbl);
+                                                 h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s + 0, v_filter, v_offset, sum_lo[0], sum_hi[0]);
             v_s[0] = v_s[4];
             res[0] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[0], sum_hi[0], shr_tbl),
                                    v_shift_offset);
 
             v_s[8] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 1 * srcStride), h_filter,
-                                                 h_offset, tbl);
+                                                 h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s + 1, v_filter, v_offset, sum_lo[1], sum_hi[1]);
             v_s[1] = v_s[5];
             res[1] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[1], sum_hi[1], shr_tbl),
                                    v_shift_offset);
 
             v_s[9] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 2 * srcStride), h_filter,
-                                                 h_offset, tbl);
+                                                 h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s + 2, v_filter, v_offset, sum_lo[2], sum_hi[2]);
             v_s[2] = v_s[6];
             res[2] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[2], sum_hi[2], shr_tbl),
                                    v_shift_offset);
 
             v_s[10] = filter8_8_ps_matmul<coeff2>(vld1q_u8(s + 3 * srcStride), h_filter,
-                                                  h_offset, tbl);
+                                                  h_offset32, tbl);
             filter8_s16x8<coeffIdy>(v_s + 3, v_filter, v_offset, sum_lo[3], sum_hi[3]);
             v_s[3] = v_s[7];
             res[3] = vqshrun_n_s16(vtbl2q_s32_s16(sum_lo[3], sum_hi[3], shr_tbl),
