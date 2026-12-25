@@ -158,38 +158,32 @@ endfunc
 
 function PFX(pixel_sub_ps_32x32_neon)
     lsl             x1, x1, #1
-    mov             w12, #4
-.Loop_sub_ps_32:
-    sub             w12, w12, #1
-.rept 4
+.rept 32
     ld1             {v0.16b-v1.16b}, [x2], x4
     ld1             {v2.16b-v3.16b}, [x3], x5
-    ld1             {v4.16b-v5.16b}, [x2], x4
-    ld1             {v6.16b-v7.16b}, [x3], x5
     usubl           v16.8h, v0.8b, v2.8b
     usubl2          v17.8h, v0.16b, v2.16b
     usubl           v18.8h, v1.8b, v3.8b
     usubl2          v19.8h, v1.16b, v3.16b
-    usubl           v20.8h, v4.8b, v6.8b
-    usubl2          v21.8h, v4.16b, v6.16b
-    usubl           v22.8h, v5.8b, v7.8b
-    usubl2          v23.8h, v5.16b, v7.16b
-    st1             {v16.8h-v19.8h}, [x0], x1
-    st1             {v20.8h-v23.8h}, [x0], x1
+    stp             q16, q17, [x0]
+    stp             q18, q19, [x0, #32]
+    add             x0, x0, x1
 .endr
-    cbnz            w12, .Loop_sub_ps_32
     ret
 endfunc
 
 function PFX(pixel_sub_ps_64x64_neon)
     lsl             x1, x1, #1
-    sub             x1, x1, #64
     mov             w12, #16
 .Loop_sub_ps_64:
     sub             w12, w12, #1
 .rept 4
-    ld1             {v0.16b-v3.16b}, [x2], x4
-    ld1             {v4.16b-v7.16b}, [x3], x5
+    ldp             q0, q1, [x2]
+    ldp             q2, q3, [x2, #32]
+    add             x2, x2, x4
+    ldp             q4, q5, [x3]
+    ldp             q6, q7, [x3, #32]
+    add             x3, x3, x5
     usubl           v16.8h, v0.8b, v4.8b
     usubl2          v17.8h, v0.16b, v4.16b
     usubl           v18.8h, v1.8b, v5.8b
@@ -198,8 +192,11 @@ function PFX(pixel_sub_ps_64x64_neon)
     usubl2          v21.8h, v2.16b, v6.16b
     usubl           v22.8h, v3.8b, v7.8b
     usubl2          v23.8h, v3.16b, v7.16b
-    st1             {v16.8h-v19.8h}, [x0], #64
-    st1             {v20.8h-v23.8h}, [x0], x1
+    stp             q16, q17, [x0]
+    stp             q18, q19, [x0, #32]
+    stp             q20, q21, [x0, #64]
+    stp             q22, q23, [x0, #96]
+    add             x0, x0, x1
 .endr
     cbnz            w12, .Loop_sub_ps_64
     ret
@@ -275,6 +272,78 @@ function PFX(pixel_sub_ps_32x64_neon)
     st1             {v20.8h-v23.8h}, [x0], x1
 .endr
     cbnz            w12, .Loop_sub_ps_32x64
+    ret
+endfunc
+
+// void blockcopy_pp_8x8_neon(pixel *dst, intptr_t dst_stride, const pixel *src, intptr_t src_stride)
+function PFX(blockcopy_pp_8x8_neon)
+.rept 8
+    ld1             {v0.8b}, [x2], x3
+    st1             {v0.8b}, [x0], x1
+.endr
+    ret
+endfunc
+
+// void blockcopy_pp_16x16_neon(pixel *dst, intptr_t dst_stride, const pixel *src, intptr_t src_stride)
+function PFX(blockcopy_pp_16x16_neon)
+.rept 16
+    ld1             {v0.16b}, [x2], x3
+    st1             {v0.16b}, [x0], x1
+.endr
+    ret
+endfunc
+
+// void pixel_add_ps_8x8_neon(pixel *dst, intptr_t dstride, const pixel *src0,
+//                            const int16_t *src1, intptr_t sstride0, intptr_t sstride1)
+function PFX(pixel_add_ps_8x8_neon)
+    lsl             x5, x5, #1
+.rept 8
+    ld1             {v0.8b}, [x2], x4
+    ld1             {v1.8h}, [x3], x5
+    uaddw           v1.8h, v1.8h, v0.8b
+    sqxtun          v1.8b, v1.8h
+    st1             {v1.8b}, [x0], x1
+.endr
+    ret
+endfunc
+
+// void pixel_add_ps_16x16_neon(pixel *dst, intptr_t dstride, const pixel *src0,
+//                              const int16_t *src1, intptr_t sstride0, intptr_t sstride1)
+function PFX(pixel_add_ps_16x16_neon)
+    lsl             x5, x5, #1
+.rept 16
+    ld1             {v0.16b}, [x2], x4
+    ld1             {v1.8h-v2.8h}, [x3], x5
+    uaddw           v1.8h, v1.8h, v0.8b
+    uaddw2          v2.8h, v2.8h, v0.16b
+    sqxtun          v1.8b, v1.8h
+    sqxtun          v2.8b, v2.8h
+    st1             {v1.8b-v2.8b}, [x0], x1
+.endr
+    ret
+endfunc
+
+// void pixel_add_ps_32x32_neon(pixel *dst, intptr_t dstride, const pixel *src0,
+//                              const int16_t *src1, intptr_t sstride0, intptr_t sstride1)
+function PFX(pixel_add_ps_32x32_neon)
+    lsl             x5, x5, #1
+.rept 32
+    ld1             {v0.16b-v1.16b}, [x2], x4
+    ldp             q2, q3, [x3]
+    ldp             q4, q5, [x3, #32]
+    add             x3, x3, x5
+    uaddw           v2.8h, v2.8h, v0.8b
+    uaddw2          v3.8h, v3.8h, v0.16b
+    uaddw           v4.8h, v4.8h, v1.8b
+    uaddw2          v5.8h, v5.8h, v1.16b
+    sqxtun          v2.8b, v2.8h
+    sqxtun          v3.8b, v3.8h
+    sqxtun          v4.8b, v4.8h
+    sqxtun          v5.8b, v5.8h
+    stp             d2, d3, [x0]
+    stp             d4, d5, [x0, #16]
+    add             x0, x0, x1
+.endr
     ret
 endfunc
 

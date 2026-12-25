@@ -13,6 +13,19 @@
 
 using namespace X265_NS;
 
+#if !(HIGH_BIT_DEPTH)
+extern "C" {
+void PFX(blockcopy_pp_8x8_neon)(pixel *dst, intptr_t dst_stride, const pixel *src, intptr_t src_stride);
+void PFX(blockcopy_pp_16x16_neon)(pixel *dst, intptr_t dst_stride, const pixel *src, intptr_t src_stride);
+void PFX(pixel_add_ps_8x8_neon)(pixel *dst, intptr_t dstride, const pixel *src0,
+                                const int16_t *src1, intptr_t sstride0, intptr_t sstride1);
+void PFX(pixel_add_ps_16x16_neon)(pixel *dst, intptr_t dstride, const pixel *src0,
+                                  const int16_t *src1, intptr_t sstride0, intptr_t sstride1);
+void PFX(pixel_add_ps_32x32_neon)(pixel *dst, intptr_t dstride, const pixel *src0,
+                                  const int16_t *src1, intptr_t sstride0, intptr_t sstride1);
+}
+#endif
+
 
 
 namespace
@@ -1186,6 +1199,73 @@ void pixel_add_ps_neon(pixel *dst, intptr_t dstride, const pixel *src0,
 }
 
 template<int width, int height>
+struct blockcopy_pp_dispatch
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, intptr_t)
+    {
+        return blockcopy_pp_neon<width, height>;
+    }
+};
+
+#if !(HIGH_BIT_DEPTH)
+template<>
+struct blockcopy_pp_dispatch<8, 8>
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, intptr_t)
+    {
+        return PFX(blockcopy_pp_8x8_neon);
+    }
+};
+
+template<>
+struct blockcopy_pp_dispatch<16, 16>
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, intptr_t)
+    {
+        return PFX(blockcopy_pp_16x16_neon);
+    }
+};
+#endif
+
+template<int width, int height>
+struct pixel_add_ps_dispatch
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, const int16_t *, intptr_t, intptr_t)
+    {
+        return pixel_add_ps_neon<width, height>;
+    }
+};
+
+#if !(HIGH_BIT_DEPTH)
+template<>
+struct pixel_add_ps_dispatch<8, 8>
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, const int16_t *, intptr_t, intptr_t)
+    {
+        return PFX(pixel_add_ps_8x8_neon);
+    }
+};
+
+template<>
+struct pixel_add_ps_dispatch<16, 16>
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, const int16_t *, intptr_t, intptr_t)
+    {
+        return PFX(pixel_add_ps_16x16_neon);
+    }
+};
+
+template<>
+struct pixel_add_ps_dispatch<32, 32>
+{
+    static void (*get())(pixel *, intptr_t, const pixel *, const int16_t *, intptr_t, intptr_t)
+    {
+        return PFX(pixel_add_ps_32x32_neon);
+    }
+};
+#endif
+
+template<int width, int height>
 void addAvg_neon(const int16_t *src0, const int16_t *src1, pixel *dst,
                  intptr_t src0Stride, intptr_t src1Stride, intptr_t dstStride)
 {
@@ -2189,7 +2269,7 @@ namespace X265_NS
 void setupPixelPrimitives_neon(EncoderPrimitives &p)
 {
 #define LUMA_PU(W, H) \
-    p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.pu[LUMA_ ## W ## x ## H].addAvg[NONALIGNED] = addAvg_neon<W, H>; \
     p.pu[LUMA_ ## W ## x ## H].addAvg[ALIGNED] = addAvg_neon<W, H>; \
     p.pu[LUMA_ ## W ## x ## H].pixelavg_pp[NONALIGNED] = pixelavg_pp_neon<W, H>; \
@@ -2197,12 +2277,12 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 
 #if !(HIGH_BIT_DEPTH)
 #define LUMA_PU_S(W, H) \
-    p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.pu[LUMA_ ## W ## x ## H].addAvg[NONALIGNED] = addAvg_neon<W, H>; \
     p.pu[LUMA_ ## W ## x ## H].addAvg[ALIGNED] = addAvg_neon<W, H>;
 #else // !(HIGH_BIT_DEPTH)
 #define LUMA_PU_S(W, H) \
-    p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.pu[LUMA_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.pu[LUMA_ ## W ## x ## H].addAvg[NONALIGNED] = addAvg_neon<W, H>; \
     p.pu[LUMA_ ## W ## x ## H].addAvg[ALIGNED] = addAvg_neon<W, H>; \
     p.pu[LUMA_ ## W ## x ## H].pixelavg_pp[NONALIGNED] = pixelavg_pp_neon<W, H>; \
@@ -2212,11 +2292,11 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 #if HIGH_BIT_DEPTH
 #define LUMA_CU(W, H) \
     p.cu[BLOCK_ ## W ## x ## H].sub_ps        = pixel_sub_ps_neon<W, H>; \
-    p.cu[BLOCK_ ## W ## x ## H].add_ps[NONALIGNED]    = pixel_add_ps_neon<W, H>; \
-    p.cu[BLOCK_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_neon<W, H>; \
+    p.cu[BLOCK_ ## W ## x ## H].add_ps[NONALIGNED]    = pixel_add_ps_dispatch<W, H>::get(); \
+    p.cu[BLOCK_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_dispatch<W, H>::get(); \
     p.cu[BLOCK_ ## W ## x ## H].blockfill_s[NONALIGNED] = blockfill_s_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].blockfill_s[ALIGNED]    = blockfill_s_neon<W>; \
-    p.cu[BLOCK_ ## W ## x ## H].copy_pp       = blockcopy_pp_neon<W, H>; \
+    p.cu[BLOCK_ ## W ## x ## H].copy_pp       = blockcopy_pp_dispatch<W, H>::get(); \
     p.cu[BLOCK_ ## W ## x ## H].copy_ss       = blockcopy_ss_neon<W, H>; \
     p.cu[BLOCK_ ## W ## x ## H].cpy2Dto1D_shl = cpy2Dto1D_shl_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].cpy1Dto2D_shl[NONALIGNED] = cpy1Dto2D_shl_neon<W>; \
@@ -2227,11 +2307,11 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 #else  // !HIGH_BIT_DEPTH
 #define LUMA_CU(W, H) \
     p.cu[BLOCK_ ## W ## x ## H].sub_ps        = pixel_sub_ps_neon<W, H>; \
-    p.cu[BLOCK_ ## W ## x ## H].add_ps[NONALIGNED]    = pixel_add_ps_neon<W, H>; \
-    p.cu[BLOCK_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_neon<W, H>; \
+    p.cu[BLOCK_ ## W ## x ## H].add_ps[NONALIGNED]    = pixel_add_ps_dispatch<W, H>::get(); \
+    p.cu[BLOCK_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_dispatch<W, H>::get(); \
     p.cu[BLOCK_ ## W ## x ## H].blockfill_s[NONALIGNED] = blockfill_s_neon<W>; \
     p.cu[BLOCK_ ## W ## x ## H].blockfill_s[ALIGNED]    = blockfill_s_neon<W>; \
-    p.cu[BLOCK_ ## W ## x ## H].copy_pp       = blockcopy_pp_neon<W, H>; \
+    p.cu[BLOCK_ ## W ## x ## H].copy_pp       = blockcopy_pp_dispatch<W, H>::get(); \
     p.cu[BLOCK_ ## W ## x ## H].copy_ps       = blockcopy_ps_neon<W, H>; \
     p.cu[BLOCK_ ## W ## x ## H].copy_ss       = blockcopy_ss_neon<W, H>; \
     p.cu[BLOCK_ ## W ## x ## H].copy_sp       = blockcopy_sp_neon<W, H>; \
@@ -2324,7 +2404,7 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 #define CHROMA_PU_420(W, H) \
     p.chroma[X265_CSP_I420].pu[CHROMA_420_ ## W ## x ## H].addAvg[NONALIGNED]  = addAvg_neon<W, H>;         \
     p.chroma[X265_CSP_I420].pu[CHROMA_420_ ## W ## x ## H].addAvg[ALIGNED]  = addAvg_neon<W, H>;         \
-    p.chroma[X265_CSP_I420].pu[CHROMA_420_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.chroma[X265_CSP_I420].pu[CHROMA_420_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
 
 
     CHROMA_PU_420(2, 4);
@@ -2382,20 +2462,20 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 
 #if HIGH_BIT_DEPTH
 #define CHROMA_CU_420(W, H) \
-    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_ss = blockcopy_ss_neon<W, H>; \
     p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].sub_ps = pixel_sub_ps_neon<W, H>;  \
-    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_neon<W, H>; \
-    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_neon<W, H>;
+    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_dispatch<W, H>::get(); \
+    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_dispatch<W, H>::get();
 #else // !HIGH_BIT_DEPTH
 #define CHROMA_CU_420(W, H) \
-    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_ps = blockcopy_ps_neon<W, H>; \
     p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_ss = blockcopy_ss_neon<W, H>; \
     p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].copy_sp = blockcopy_sp_neon<W, H>; \
     p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].sub_ps = pixel_sub_ps_neon<W, H>;  \
-    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_neon<W, H>; \
-    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_neon<W, H>;
+    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_dispatch<W, H>::get(); \
+    p.chroma[X265_CSP_I420].cu[BLOCK_420_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_dispatch<W, H>::get();
 #endif // HIGH_BIT_DEPTH
 
     CHROMA_CU_420(4, 4)
@@ -2413,7 +2493,7 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 #define CHROMA_PU_422(W, H) \
     p.chroma[X265_CSP_I422].pu[CHROMA_422_ ## W ## x ## H].addAvg[NONALIGNED]  = addAvg_neon<W, H>;         \
     p.chroma[X265_CSP_I422].pu[CHROMA_422_ ## W ## x ## H].addAvg[ALIGNED]  = addAvg_neon<W, H>;         \
-    p.chroma[X265_CSP_I422].pu[CHROMA_422_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.chroma[X265_CSP_I422].pu[CHROMA_422_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
 
 
     CHROMA_PU_422(2, 4);
@@ -2473,20 +2553,20 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
 
 #if HIGH_BIT_DEPTH
 #define CHROMA_CU_422(W, H) \
-    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_ss = blockcopy_ss_neon<W, H>; \
     p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].sub_ps = pixel_sub_ps_neon<W, H>; \
-    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_neon<W, H>; \
-    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_neon<W, H>;
+    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_dispatch<W, H>::get(); \
+    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_dispatch<W, H>::get();
 #else // !HIGH_BIT_DEPTH
 #define CHROMA_CU_422(W, H) \
-    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_pp = blockcopy_pp_neon<W, H>; \
+    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_pp = blockcopy_pp_dispatch<W, H>::get(); \
     p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_ps = blockcopy_ps_neon<W, H>; \
     p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_ss = blockcopy_ss_neon<W, H>; \
     p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].copy_sp = blockcopy_sp_neon<W, H>; \
     p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].sub_ps = pixel_sub_ps_neon<W, H>; \
-    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_neon<W, H>; \
-    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_neon<W, H>;
+    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[NONALIGNED] = pixel_add_ps_dispatch<W, H>::get(); \
+    p.chroma[X265_CSP_I422].cu[BLOCK_422_ ## W ## x ## H].add_ps[ALIGNED] = pixel_add_ps_dispatch<W, H>::get();
 #endif // HIGH_BIT_DEPTH
 
 
