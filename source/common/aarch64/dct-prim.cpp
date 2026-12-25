@@ -937,7 +937,7 @@ static inline void partialButterfly32_neon(const int16_t *src, int16_t *dst, int
 }
 
 template<int shift>
-static inline void partialButterfly8_neon(const int16_t *src, int16_t *dst)
+static inline void partialButterfly8_neon(const int16_t *src, int16_t *dst, intptr_t srcStride)
 {
     const int line = 8;
 
@@ -945,13 +945,15 @@ static inline void partialButterfly8_neon(const int16_t *src, int16_t *dst)
     int32x4_t EE[line / 2];
     int32x4_t EO[line / 2];
 
+    const int16_t *row0 = src;
     for (int i = 0; i < line; i += 2)
     {
-        int16x4_t s0_lo = vld1_s16(src + i * line);
-        int16x4_t s0_hi = vrev64_s16(vld1_s16(src + i * line + 4));
-
-        int16x4_t s1_lo = vld1_s16(src + (i + 1) * line);
-        int16x4_t s1_hi = vrev64_s16(vld1_s16(src + (i + 1) * line + 4));
+        const int16_t *row1 = row0 + srcStride;
+        const int16x4_t s0_lo = vld1_s16(row0);
+        const int16x4_t s0_hi = vrev64_s16(vld1_s16(row0 + 4));
+        const int16x4_t s1_lo = vld1_s16(row1);
+        const int16x4_t s1_hi = vrev64_s16(vld1_s16(row1 + 4));
+        row0 = row1 + srcStride;
 
         int32x4_t E0 = vaddl_s16(s0_lo, s0_hi);
         int32x4_t E1 = vaddl_s16(s1_lo, s1_hi);
@@ -1027,6 +1029,73 @@ static inline void partialButterfly8_neon(const int16_t *src, int16_t *dst)
 
         d += 4;
     }
+}
+
+static const uint16_t g_bit_weights[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+
+static inline void scan_masks_32(const int16_t *src, uint32_t &row_mask, uint32_t &col_mask)
+{
+    const uint16x8_t weights = vld1q_u16(g_bit_weights);
+    uint16x8_t col0 = vdupq_n_u16(0);
+    uint16x8_t col1 = vdupq_n_u16(0);
+    uint16x8_t col2 = vdupq_n_u16(0);
+    uint16x8_t col3 = vdupq_n_u16(0);
+    uint32_t rmask = 0;
+    X265_PRAGMA_UNROLL(16)
+    for (int r = 0; r < 32; r += 2) {
+        const uint16x8x4_t a = vld1q_u16_x4(reinterpret_cast<const uint16_t *>(src + r * 32));
+        const uint16x8x4_t b = vld1q_u16_x4(reinterpret_cast<const uint16_t *>(src + (r + 1) * 32));
+        col0 = vorrq_u16(col0, vorrq_u16(a.val[0], b.val[0]));
+        col1 = vorrq_u16(col1, vorrq_u16(a.val[1], b.val[1]));
+        col2 = vorrq_u16(col2, vorrq_u16(a.val[2], b.val[2]));
+        col3 = vorrq_u16(col3, vorrq_u16(a.val[3], b.val[3]));
+        const uint16x8_t aor = vorrq_u16(vorrq_u16(a.val[0], a.val[1]), vorrq_u16(a.val[2], a.val[3]));
+        const uint16x8_t bor = vorrq_u16(vorrq_u16(b.val[0], b.val[1]), vorrq_u16(b.val[2], b.val[3]));
+        rmask |= (uint32_t)(vmaxvq_u16(aor) != 0) << r;
+        rmask |= (uint32_t)(vmaxvq_u16(bor) != 0) << (r + 1);
+    }
+    const uint16x8_t nz0 = vtstq_u16(col0, col0);
+    const uint16x8_t nz1 = vtstq_u16(col1, col1);
+    const uint16x8_t nz2 = vtstq_u16(col2, col2);
+    const uint16x8_t nz3 = vtstq_u16(col3, col3);
+    const uint32_t m0 = (uint32_t)vaddvq_u16(vandq_u16(nz0, weights));
+    const uint32_t m1 = (uint32_t)vaddvq_u16(vandq_u16(nz1, weights));
+    const uint32_t m2 = (uint32_t)vaddvq_u16(vandq_u16(nz2, weights));
+    const uint32_t m3 = (uint32_t)vaddvq_u16(vandq_u16(nz3, weights));
+    row_mask = rmask;
+    col_mask = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+}
+
+static inline void fill_zero_32(int16_t *dst, intptr_t dstStride)
+{
+    const int16x8_t z = vdupq_n_s16(0);
+    for (int y = 0; y < 32; y++) {
+        vst1q_s16(dst + y * dstStride + 0, z);
+        vst1q_s16(dst + y * dstStride + 8, z);
+        vst1q_s16(dst + y * dstStride + 16, z);
+        vst1q_s16(dst + y * dstStride + 24, z);
+    }
+}
+
+static inline uint32_t scan_group_mask_16(const int16_t *src)
+{
+    uint16x8_t col0 = vdupq_n_u16(0);
+    uint16x8_t col1 = vdupq_n_u16(0);
+    X265_PRAGMA_UNROLL(8)
+    for (int r = 0; r < 16; r += 2) {
+        const uint16x8x4_t v = vld1q_u16_x4(reinterpret_cast<const uint16_t *>(src + r * 16));
+        col0 = vorrq_u16(col0, vorrq_u16(v.val[0], v.val[2]));
+        col1 = vorrq_u16(col1, vorrq_u16(v.val[1], v.val[3]));
+    }
+    const uint16x4_t g0 = vget_low_u16(col0);
+    const uint16x4_t g1 = vget_high_u16(col0);
+    const uint16x4_t g2 = vget_low_u16(col1);
+    const uint16x4_t g3 = vget_high_u16(col1);
+    const uint32_t m0 = (vmaxv_u16(g0) != 0) ? 1u : 0u;
+    const uint32_t m1 = (vmaxv_u16(g1) != 0) ? 2u : 0u;
+    const uint32_t m2 = (vmaxv_u16(g2) != 0) ? 4u : 0u;
+    const uint32_t m3 = (vmaxv_u16(g3) != 0) ? 8u : 0u;
+    return m0 | m1 | m2 | m3;
 }
 
 template<int shift>
@@ -1200,14 +1269,196 @@ static inline void partialButterflyInverse8_neon(const int16_t *src, int16_t *ds
     vst1q_s16(dst + 7 * dstStride, d7);
 }
 
+static inline bool high_cols_nonzero_8(const int16_t *src)
+{
+    uint16x4_t acc = vld1_u16(reinterpret_cast<const uint16_t *>(src + 4));
+    X265_PRAGMA_UNROLL(7)
+    for (int r = 1; r < 8; r++) {
+        acc = vorr_u16(acc, vld1_u16(reinterpret_cast<const uint16_t *>(src + r * 8 + 4)));
+    }
+    return vmaxv_u16(acc) != 0;
+}
+
+template<int shift>
+static inline void partialButterflyInverse8_lowonly_neon(const int16_t *src, int16_t *dst)
+{
+    const int16x4_t s1 = vld1_s16(src + 1 * 8);
+    const int16x4_t c_odd = vld1_s16(g_t8[1]);
+    int32x4_t O0 = vmull_lane_s16(s1, c_odd, 0);
+    int32x4_t O1 = vmull_lane_s16(s1, c_odd, 1);
+    int32x4_t O2 = vmull_lane_s16(s1, c_odd, 2);
+    int32x4_t O3 = vmull_lane_s16(s1, c_odd, 3);
+    const int16x4_t s3 = vld1_s16(src + 3 * 8);
+    if (vget_lane_u64(vreinterpret_u64_s16(s3), 0) != 0) {
+        O0 = vmlal_lane_s16(O0, s3, c_odd, 1);
+        O1 = vmlsl_lane_s16(O1, s3, c_odd, 3);
+        O2 = vmlsl_lane_s16(O2, s3, c_odd, 0);
+        O3 = vmlsl_lane_s16(O3, s3, c_odd, 2);
+    }
+    const int16x4_t s5 = vld1_s16(src + 5 * 8);
+    if (vget_lane_u64(vreinterpret_u64_s16(s5), 0) != 0) {
+        O0 = vmlal_lane_s16(O0, s5, c_odd, 2);
+        O1 = vmlsl_lane_s16(O1, s5, c_odd, 0);
+        O2 = vmlal_lane_s16(O2, s5, c_odd, 3);
+        O3 = vmlal_lane_s16(O3, s5, c_odd, 1);
+    }
+    const int16x4_t s7 = vld1_s16(src + 7 * 8);
+    if (vget_lane_u64(vreinterpret_u64_s16(s7), 0) != 0) {
+        O0 = vmlal_lane_s16(O0, s7, c_odd, 3);
+        O1 = vmlsl_lane_s16(O1, s7, c_odd, 2);
+        O2 = vmlal_lane_s16(O2, s7, c_odd, 1);
+        O3 = vmlsl_lane_s16(O3, s7, c_odd, 0);
+    }
+
+    const int16x4_t s2 = vld1_s16(src + 2 * 8);
+    const int16x4_t c_even = vld1_s16(g_t8[2]);
+    int32x4_t EO0 = vmull_lane_s16(s2, c_even, 0);
+    int32x4_t EO1 = vmull_lane_s16(s2, c_even, 1);
+    const int16x4_t s6 = vld1_s16(src + 6 * 8);
+    if (vget_lane_u64(vreinterpret_u64_s16(s6), 0) != 0) {
+        EO0 = vmlal_lane_s16(EO0, s6, c_even, 1);
+        EO1 = vmlsl_lane_s16(EO1, s6, c_even, 0);
+    }
+
+    const int16x4_t s0 = vld1_s16(src + 0 * 8);
+    const int16x4_t s4 = vld1_s16(src + 4 * 8);
+    int32x4_t EE0;
+    int32x4_t EE1;
+    if (vget_lane_u64(vreinterpret_u64_s16(s4), 0) != 0) {
+        EE0 = vshlq_n_s32(vaddl_s16(s0, s4), 6);
+        EE1 = vshll_n_s16(vsub_s16(s0, s4), 6);
+    } else {
+        const int32x4_t ee = vshll_n_s16(s0, 6);
+        EE0 = ee;
+        EE1 = ee;
+    }
+
+    const int32x4_t E0 = vaddq_s32(EE0, EO0);
+    const int32x4_t E1 = vaddq_s32(EE1, EO1);
+    const int32x4_t E2 = vsubq_s32(EE1, EO1);
+    const int32x4_t E3 = vsubq_s32(EE0, EO0);
+
+    const int16x4_t v0 = vqrshrn_n_s32(vaddq_s32(E0, O0), shift);
+    const int16x4_t v1 = vqrshrn_n_s32(vaddq_s32(E1, O1), shift);
+    const int16x4_t v2 = vqrshrn_n_s32(vaddq_s32(E2, O2), shift);
+    const int16x4_t v3 = vqrshrn_n_s32(vaddq_s32(E3, O3), shift);
+    const int16x4_t v4 = vqrshrn_n_s32(vsubq_s32(E3, O3), shift);
+    const int16x4_t v5 = vqrshrn_n_s32(vsubq_s32(E2, O2), shift);
+    const int16x4_t v6 = vqrshrn_n_s32(vsubq_s32(E1, O1), shift);
+    const int16x4_t v7 = vqrshrn_n_s32(vsubq_s32(E0, O0), shift);
+
+    int16x8_t o0;
+    int16x8_t o1;
+    int16x8_t o2;
+    int16x8_t o3;
+    transpose_4x8_s16(v0, v1, v2, v3, v4, v5, v6, v7, o0, o1, o2, o3);
+    vst1q_s16(dst + 0 * 8, o0);
+    vst1q_s16(dst + 1 * 8, o1);
+    vst1q_s16(dst + 2 * 8, o2);
+    vst1q_s16(dst + 3 * 8, o3);
+}
+
+template<int shift>
+static inline void partialButterflyInverse8_rows03_neon(const int16_t *src, int16_t *dst,
+                                                        intptr_t dstStride)
+{
+    const int16x8_t s1 = vld1q_s16(src + 1 * 8);
+    const int16x4_t c_odd = vld1_s16(g_t8[1]);
+    int32x4_t O_lo0 = vmull_lane_s16(vget_low_s16(s1), c_odd, 0);
+    int32x4_t O_lo1 = vmull_lane_s16(vget_low_s16(s1), c_odd, 1);
+    int32x4_t O_lo2 = vmull_lane_s16(vget_low_s16(s1), c_odd, 2);
+    int32x4_t O_lo3 = vmull_lane_s16(vget_low_s16(s1), c_odd, 3);
+    int32x4_t O_hi0 = vmull_lane_s16(vget_high_s16(s1), c_odd, 0);
+    int32x4_t O_hi1 = vmull_lane_s16(vget_high_s16(s1), c_odd, 1);
+    int32x4_t O_hi2 = vmull_lane_s16(vget_high_s16(s1), c_odd, 2);
+    int32x4_t O_hi3 = vmull_lane_s16(vget_high_s16(s1), c_odd, 3);
+    const int16x8_t s3 = vld1q_s16(src + 3 * 8);
+    if ((vgetq_lane_u64(vreinterpretq_u64_s16(s3), 0) |
+         vgetq_lane_u64(vreinterpretq_u64_s16(s3), 1)) != 0) {
+        O_lo0 = vmlal_lane_s16(O_lo0, vget_low_s16(s3), c_odd, 1);
+        O_lo1 = vmlsl_lane_s16(O_lo1, vget_low_s16(s3), c_odd, 3);
+        O_lo2 = vmlsl_lane_s16(O_lo2, vget_low_s16(s3), c_odd, 0);
+        O_lo3 = vmlsl_lane_s16(O_lo3, vget_low_s16(s3), c_odd, 2);
+        O_hi0 = vmlal_lane_s16(O_hi0, vget_high_s16(s3), c_odd, 1);
+        O_hi1 = vmlsl_lane_s16(O_hi1, vget_high_s16(s3), c_odd, 3);
+        O_hi2 = vmlsl_lane_s16(O_hi2, vget_high_s16(s3), c_odd, 0);
+        O_hi3 = vmlsl_lane_s16(O_hi3, vget_high_s16(s3), c_odd, 2);
+    }
+
+    const int16x8_t s2 = vld1q_s16(src + 2 * 8);
+    const int16x4_t c_even = vld1_s16(g_t8[2]);
+    const int32x4_t EO_lo0 = vmull_lane_s16(vget_low_s16(s2), c_even, 0);
+    const int32x4_t EO_lo1 = vmull_lane_s16(vget_low_s16(s2), c_even, 1);
+    const int32x4_t EO_hi0 = vmull_lane_s16(vget_high_s16(s2), c_even, 0);
+    const int32x4_t EO_hi1 = vmull_lane_s16(vget_high_s16(s2), c_even, 1);
+
+    const int16x8_t s0 = vld1q_s16(src + 0 * 8);
+    const int32x4_t EE_lo = vshll_n_s16(vget_low_s16(s0), 6);
+    const int32x4_t EE_hi = vshll_n_s16(vget_high_s16(s0), 6);
+
+    const int32x4_t E_lo0 = vaddq_s32(EE_lo, EO_lo0);
+    const int32x4_t E_lo1 = vaddq_s32(EE_lo, EO_lo1);
+    const int32x4_t E_lo2 = vsubq_s32(EE_lo, EO_lo1);
+    const int32x4_t E_lo3 = vsubq_s32(EE_lo, EO_lo0);
+    const int32x4_t E_hi0 = vaddq_s32(EE_hi, EO_hi0);
+    const int32x4_t E_hi1 = vaddq_s32(EE_hi, EO_hi1);
+    const int32x4_t E_hi2 = vsubq_s32(EE_hi, EO_hi1);
+    const int32x4_t E_hi3 = vsubq_s32(EE_hi, EO_hi0);
+
+    const int16x4_t l0 = vqrshrn_n_s32(vaddq_s32(E_lo0, O_lo0), shift);
+    const int16x4_t l1 = vqrshrn_n_s32(vaddq_s32(E_lo1, O_lo1), shift);
+    const int16x4_t l2 = vqrshrn_n_s32(vaddq_s32(E_lo2, O_lo2), shift);
+    const int16x4_t l3 = vqrshrn_n_s32(vaddq_s32(E_lo3, O_lo3), shift);
+    const int16x4_t l4 = vqrshrn_n_s32(vsubq_s32(E_lo3, O_lo3), shift);
+    const int16x4_t l5 = vqrshrn_n_s32(vsubq_s32(E_lo2, O_lo2), shift);
+    const int16x4_t l6 = vqrshrn_n_s32(vsubq_s32(E_lo1, O_lo1), shift);
+    const int16x4_t l7 = vqrshrn_n_s32(vsubq_s32(E_lo0, O_lo0), shift);
+    const int16x4_t h0 = vqrshrn_n_s32(vaddq_s32(E_hi0, O_hi0), shift);
+    const int16x4_t h1 = vqrshrn_n_s32(vaddq_s32(E_hi1, O_hi1), shift);
+    const int16x4_t h2 = vqrshrn_n_s32(vaddq_s32(E_hi2, O_hi2), shift);
+    const int16x4_t h3 = vqrshrn_n_s32(vaddq_s32(E_hi3, O_hi3), shift);
+    const int16x4_t h4 = vqrshrn_n_s32(vsubq_s32(E_hi3, O_hi3), shift);
+    const int16x4_t h5 = vqrshrn_n_s32(vsubq_s32(E_hi2, O_hi2), shift);
+    const int16x4_t h6 = vqrshrn_n_s32(vsubq_s32(E_hi1, O_hi1), shift);
+    const int16x4_t h7 = vqrshrn_n_s32(vsubq_s32(E_hi0, O_hi0), shift);
+
+    int16x8_t d0;
+    int16x8_t d1;
+    int16x8_t d2;
+    int16x8_t d3;
+    int16x8_t d4;
+    int16x8_t d5;
+    int16x8_t d6;
+    int16x8_t d7;
+    transpose_4x8_s16(l0, l1, l2, l3, l4, l5, l6, l7, d0, d1, d2, d3);
+    transpose_4x8_s16(h0, h1, h2, h3, h4, h5, h6, h7, d4, d5, d6, d7);
+    vst1q_s16(dst + 0 * dstStride, d0);
+    vst1q_s16(dst + 1 * dstStride, d1);
+    vst1q_s16(dst + 2 * dstStride, d2);
+    vst1q_s16(dst + 3 * dstStride, d3);
+    vst1q_s16(dst + 4 * dstStride, d4);
+    vst1q_s16(dst + 5 * dstStride, d5);
+    vst1q_s16(dst + 6 * dstStride, d6);
+    vst1q_s16(dst + 7 * dstStride, d7);
+}
+
 template<int shift>
 static inline void partialButterflyInverse16_neon(const int16_t *src, int16_t *dst,
-                                                  intptr_t dstStride)
+                                                  intptr_t dstStride, uint32_t group_mask)
 {
     const int line = 16;
 
     for (int i = 0; i < 4; i++)
     {
+        if ((group_mask & (1u << i)) == 0) {
+            const int16x8_t z = vdupq_n_s16(0);
+            int16_t *drow = dst + 4 * i * dstStride;
+            for (int r = 0; r < 4; r++) {
+                vst1q_s16(drow + r * dstStride + 0, z);
+                vst1q_s16(drow + r * dstStride + 8, z);
+            }
+            continue;
+        }
         int32x4_t EEE[2];
         const int16x4_t s0 = vld1_s16(src + 0 * line + 4 * i);
         const int16x4_t s8 = vld1_s16(src + 8 * line + 4 * i);
@@ -1414,30 +1665,63 @@ static inline void partialButterflyInverse16_neon(const int16_t *src, int16_t *d
 
 template<int shift>
 static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *dst,
-                                                  intptr_t dstStride)
+                                                  intptr_t dstStride, uint32_t row_mask,
+                                                  uint32_t group_mask)
 {
     const int line = 32;
 
     for (int i = 0; i < 8; i++)
     {
+        if ((group_mask & (1u << i)) == 0) {
+            continue;
+        }
         int32x4_t EEEE[2];
-        const int16x4_t s0 = vld1_s16(src + 0 * line + 4 * i);
-        const int16x4_t s16 = vld1_s16(src + 16 * line + 4 * i);
-        // Replace multiply by 64 with left shift by 6.
-        EEEE[0] = vshlq_n_s32(vaddl_s16(s0, s16), 6);
-        EEEE[1] = vshlq_n_s32(vsubl_s16(s0, s16), 6);
+        const bool has0 = (row_mask & 1u) != 0;
+        const bool has16 = (row_mask & (1u << 16)) != 0;
+        if (has0 && has16) {
+            const int16x4_t s0 = vld1_s16(src + 0 * line + 4 * i);
+            const int16x4_t s16 = vld1_s16(src + 16 * line + 4 * i);
+            EEEE[0] = vshlq_n_s32(vaddl_s16(s0, s16), 6);
+            EEEE[1] = vshlq_n_s32(vsubl_s16(s0, s16), 6);
+        } else if (has0) {
+            const int16x4_t s0 = vld1_s16(src + 0 * line + 4 * i);
+            const int32x4_t e0 = vshll_n_s16(s0, 6);
+            EEEE[0] = e0;
+            EEEE[1] = e0;
+        } else if (has16) {
+            const int16x4_t s16 = vld1_s16(src + 16 * line + 4 * i);
+            const int32x4_t e16 = vshll_n_s16(s16, 6);
+            EEEE[0] = e16;
+            EEEE[1] = vnegq_s32(e16);
+        } else {
+            const int32x4_t z = vdupq_n_s32(0);
+            EEEE[0] = z;
+            EEEE[1] = z;
+        }
 
         int32x4_t EEEO[2];
-        const int16x4_t c8 = vld1_s16(g_t32[8]);
-        const int16x4_t s8 = vld1_s16(src + 8 * line + 4 * i);
-        EEEO[0] = vmull_lane_s16(s8, c8, 0); // 83
-        EEEO[1] = vmull_lane_s16(s8, c8, 1); // 36
-
-        const int16x4_t s24 = vld1_s16(src + 24 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s24), 0) != 0)
-        {
-            EEEO[0] = vmlal_lane_s16(EEEO[0], s24, c8, 1); //  36
-            EEEO[1] = vmlsl_lane_s16(EEEO[1], s24, c8, 0); // -83
+        const bool has8 = (row_mask & (1u << 8)) != 0;
+        const bool has24 = (row_mask & (1u << 24)) != 0;
+        if (has8 || has24) {
+            const int16x4_t c8 = vld1_s16(g_t32[8]);
+            if (has8) {
+                const int16x4_t s8 = vld1_s16(src + 8 * line + 4 * i);
+                EEEO[0] = vmull_lane_s16(s8, c8, 0); // 83
+                EEEO[1] = vmull_lane_s16(s8, c8, 1); // 36
+                if (has24) {
+                    const int16x4_t s24 = vld1_s16(src + 24 * line + 4 * i);
+                    EEEO[0] = vmlal_lane_s16(EEEO[0], s24, c8, 1); //  36
+                    EEEO[1] = vmlsl_lane_s16(EEEO[1], s24, c8, 0); // -83
+                }
+            } else {
+                const int16x4_t s24 = vld1_s16(src + 24 * line + 4 * i);
+                EEEO[0] = vmull_lane_s16(s24, c8, 1); // 36
+                EEEO[1] = vmlsl_lane_s16(vdupq_n_s32(0), s24, c8, 0); // -83
+            }
+        } else {
+            const int32x4_t z = vdupq_n_s32(0);
+            EEEO[0] = z;
+            EEEO[1] = z;
         }
 
         int32x4_t EEE[4];
@@ -1449,33 +1733,38 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
 
         int32x4_t EEO[4];
         const int16x4_t c4 = vld1_s16(g_t32[4]);
-        const int16x4_t s4 = vld1_s16(src + 4 * line + 4 * i);
-        EEO[0] = vmull_lane_s16(s4, c4, 0); // 89
-        EEO[1] = vmull_lane_s16(s4, c4, 1); // 75
-        EEO[2] = vmull_lane_s16(s4, c4, 2); // 50
-        EEO[3] = vmull_lane_s16(s4, c4, 3); // 18
+        if ((row_mask & (1u << 4)) != 0) {
+            const int16x4_t s4 = vld1_s16(src + 4 * line + 4 * i);
+            EEO[0] = vmull_lane_s16(s4, c4, 0); // 89
+            EEO[1] = vmull_lane_s16(s4, c4, 1); // 75
+            EEO[2] = vmull_lane_s16(s4, c4, 2); // 50
+            EEO[3] = vmull_lane_s16(s4, c4, 3); // 18
+        } else {
+            const int32x4_t z = vdupq_n_s32(0);
+            EEO[0] = z;
+            EEO[1] = z;
+            EEO[2] = z;
+            EEO[3] = z;
+        }
 
-        const int16x4_t s12 = vld1_s16(src + 12 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s12), 0) != 0)
-        {
+        if ((row_mask & (1u << 12)) != 0) {
+            const int16x4_t s12 = vld1_s16(src + 12 * line + 4 * i);
             EEO[0] = vmlal_lane_s16(EEO[0], s12, c4, 1); //  75
             EEO[1] = vmlsl_lane_s16(EEO[1], s12, c4, 3); // -18
             EEO[2] = vmlsl_lane_s16(EEO[2], s12, c4, 0); // -89
             EEO[3] = vmlsl_lane_s16(EEO[3], s12, c4, 2); // -50
         }
 
-        const int16x4_t s20 = vld1_s16(src + 20 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s20), 0) != 0)
-        {
+        if ((row_mask & (1u << 20)) != 0) {
+            const int16x4_t s20 = vld1_s16(src + 20 * line + 4 * i);
             EEO[0] = vmlal_lane_s16(EEO[0], s20, c4, 2); //  50
             EEO[1] = vmlsl_lane_s16(EEO[1], s20, c4, 0); // -89
             EEO[2] = vmlal_lane_s16(EEO[2], s20, c4, 3); //  18
             EEO[3] = vmlal_lane_s16(EEO[3], s20, c4, 1); //  75
         }
 
-        const int16x4_t s28 = vld1_s16(src + 28 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s28), 0) != 0)
-        {
+        if ((row_mask & (1u << 28)) != 0) {
+            const int16x4_t s28 = vld1_s16(src + 28 * line + 4 * i);
             EEO[0] = vmlal_lane_s16(EEO[0], s28, c4, 3); //  18
             EEO[1] = vmlsl_lane_s16(EEO[1], s28, c4, 2); // -50
             EEO[2] = vmlal_lane_s16(EEO[2], s28, c4, 1); //  75
@@ -1491,19 +1780,25 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
 
         int32x4_t EO[8];
         const int16x8_t c2 = vld1q_s16(g_t32[2]);
-        const int16x4_t s2 = vld1_s16(src + 2 * line + 4 * i);
-        EO[0] = vmull_laneq_s16(s2, c2, 0); // 90
-        EO[1] = vmull_laneq_s16(s2, c2, 1); // 87
-        EO[2] = vmull_laneq_s16(s2, c2, 2); // 80
-        EO[3] = vmull_laneq_s16(s2, c2, 3); // 70
-        EO[4] = vmull_laneq_s16(s2, c2, 4); // 57
-        EO[5] = vmull_laneq_s16(s2, c2, 5); // 43
-        EO[6] = vmull_laneq_s16(s2, c2, 6); // 25
-        EO[7] = vmull_laneq_s16(s2, c2, 7); //  9
+        if ((row_mask & (1u << 2)) != 0) {
+            const int16x4_t s2 = vld1_s16(src + 2 * line + 4 * i);
+            EO[0] = vmull_laneq_s16(s2, c2, 0); // 90
+            EO[1] = vmull_laneq_s16(s2, c2, 1); // 87
+            EO[2] = vmull_laneq_s16(s2, c2, 2); // 80
+            EO[3] = vmull_laneq_s16(s2, c2, 3); // 70
+            EO[4] = vmull_laneq_s16(s2, c2, 4); // 57
+            EO[5] = vmull_laneq_s16(s2, c2, 5); // 43
+            EO[6] = vmull_laneq_s16(s2, c2, 6); // 25
+            EO[7] = vmull_laneq_s16(s2, c2, 7); //  9
+        } else {
+            const int32x4_t z = vdupq_n_s32(0);
+            for (int j = 0; j < 8; j++) {
+                EO[j] = z;
+            }
+        }
 
-        const int16x4_t s6 = vld1_s16(src + 6 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s6), 0) != 0)
-        {
+        if ((row_mask & (1u << 6)) != 0) {
+            const int16x4_t s6 = vld1_s16(src + 6 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s6, c2, 1); //  87
             EO[1] = vmlal_laneq_s16(EO[1], s6, c2, 4); //  57
             EO[2] = vmlal_laneq_s16(EO[2], s6, c2, 7); //   9
@@ -1514,9 +1809,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             EO[7] = vmlsl_laneq_s16(EO[7], s6, c2, 6); // -25
         }
 
-        const int16x4_t s10 = vld1_s16(src + 10 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s10), 0) != 0)
-        {
+        if ((row_mask & (1u << 10)) != 0) {
+            const int16x4_t s10 = vld1_s16(src + 10 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s10, c2, 2); //  80
             EO[1] = vmlal_laneq_s16(EO[1], s10, c2, 7); //   9
             EO[2] = vmlsl_laneq_s16(EO[2], s10, c2, 3); // -70
@@ -1527,9 +1821,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             EO[7] = vmlal_laneq_s16(EO[7], s10, c2, 5); //  43
         }
 
-        const int16x4_t s14 = vld1_s16(src + 14 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s14), 0) != 0)
-        {
+        if ((row_mask & (1u << 14)) != 0) {
+            const int16x4_t s14 = vld1_s16(src + 14 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s14, c2, 3); //  70
             EO[1] = vmlsl_laneq_s16(EO[1], s14, c2, 5); // -43
             EO[2] = vmlsl_laneq_s16(EO[2], s14, c2, 1); // -87
@@ -1540,9 +1833,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             EO[7] = vmlsl_laneq_s16(EO[7], s14, c2, 4); // -57
         }
 
-        const int16x4_t s18 = vld1_s16(src + 18 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s18), 0) != 0)
-        {
+        if ((row_mask & (1u << 18)) != 0) {
+            const int16x4_t s18 = vld1_s16(src + 18 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s18, c2, 4); //  57
             EO[1] = vmlsl_laneq_s16(EO[1], s18, c2, 2); // -80
             EO[2] = vmlsl_laneq_s16(EO[2], s18, c2, 6); // -25
@@ -1553,9 +1845,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             EO[7] = vmlal_laneq_s16(EO[7], s18, c2, 3); //  70
         }
 
-        const int16x4_t s22 = vld1_s16(src + 22 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s22), 0) != 0)
-        {
+        if ((row_mask & (1u << 22)) != 0) {
+            const int16x4_t s22 = vld1_s16(src + 22 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s22, c2, 5); //  43
             EO[1] = vmlsl_laneq_s16(EO[1], s22, c2, 0); // -90
             EO[2] = vmlal_laneq_s16(EO[2], s22, c2, 4); //  57
@@ -1566,9 +1857,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             EO[7] = vmlsl_laneq_s16(EO[7], s22, c2, 2); // -80
         }
 
-        const int16x4_t s26 = vld1_s16(src + 26 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s26), 0) != 0)
-        {
+        if ((row_mask & (1u << 26)) != 0) {
+            const int16x4_t s26 = vld1_s16(src + 26 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s26, c2, 6); //  25
             EO[1] = vmlsl_laneq_s16(EO[1], s26, c2, 3); // -70
             EO[2] = vmlal_laneq_s16(EO[2], s26, c2, 0); //  90
@@ -1579,9 +1869,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             EO[7] = vmlal_laneq_s16(EO[7], s26, c2, 1); //  87
         }
 
-        const int16x4_t s30 = vld1_s16(src + 30 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s30), 0) != 0)
-        {
+        if ((row_mask & (1u << 30)) != 0) {
+            const int16x4_t s30 = vld1_s16(src + 30 * line + 4 * i);
             EO[0] = vmlal_laneq_s16(EO[0], s30, c2, 7); //   9
             EO[1] = vmlsl_laneq_s16(EO[1], s30, c2, 6); // -25
             EO[2] = vmlal_laneq_s16(EO[2], s30, c2, 5); //  43
@@ -1602,27 +1891,33 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
         int32x4_t O[16];
         const int16x8_t c1_lo = vld1q_s16(g_t32[1] + 0);
         const int16x8_t c1_hi = vld1q_s16(g_t32[1] + 8);
-        const int16x4_t s1 = vld1_s16(src + 1 * line + 4 * i);
-        O[0] = vmull_laneq_s16(s1, c1_lo, 0);  // 90
-        O[1] = vmull_laneq_s16(s1, c1_lo, 1);  // 90
-        O[2] = vmull_laneq_s16(s1, c1_lo, 2);  // 88
-        O[3] = vmull_laneq_s16(s1, c1_lo, 3);  // 85
-        O[4] = vmull_laneq_s16(s1, c1_lo, 4);  // 82
-        O[5] = vmull_laneq_s16(s1, c1_lo, 5);  // 78
-        O[6] = vmull_laneq_s16(s1, c1_lo, 6);  // 73
-        O[7] = vmull_laneq_s16(s1, c1_lo, 7);  // 67
-        O[8] = vmull_laneq_s16(s1, c1_hi, 0);  // 61
-        O[9] = vmull_laneq_s16(s1, c1_hi, 1);  // 54
-        O[10] = vmull_laneq_s16(s1, c1_hi, 2); // 46
-        O[11] = vmull_laneq_s16(s1, c1_hi, 3); // 38
-        O[12] = vmull_laneq_s16(s1, c1_hi, 4); // 31
-        O[13] = vmull_laneq_s16(s1, c1_hi, 5); // 22
-        O[14] = vmull_laneq_s16(s1, c1_hi, 6); // 13
-        O[15] = vmull_laneq_s16(s1, c1_hi, 7); //  4
+        if ((row_mask & (1u << 1)) != 0) {
+            const int16x4_t s1 = vld1_s16(src + 1 * line + 4 * i);
+            O[0] = vmull_laneq_s16(s1, c1_lo, 0);  // 90
+            O[1] = vmull_laneq_s16(s1, c1_lo, 1);  // 90
+            O[2] = vmull_laneq_s16(s1, c1_lo, 2);  // 88
+            O[3] = vmull_laneq_s16(s1, c1_lo, 3);  // 85
+            O[4] = vmull_laneq_s16(s1, c1_lo, 4);  // 82
+            O[5] = vmull_laneq_s16(s1, c1_lo, 5);  // 78
+            O[6] = vmull_laneq_s16(s1, c1_lo, 6);  // 73
+            O[7] = vmull_laneq_s16(s1, c1_lo, 7);  // 67
+            O[8] = vmull_laneq_s16(s1, c1_hi, 0);  // 61
+            O[9] = vmull_laneq_s16(s1, c1_hi, 1);  // 54
+            O[10] = vmull_laneq_s16(s1, c1_hi, 2); // 46
+            O[11] = vmull_laneq_s16(s1, c1_hi, 3); // 38
+            O[12] = vmull_laneq_s16(s1, c1_hi, 4); // 31
+            O[13] = vmull_laneq_s16(s1, c1_hi, 5); // 22
+            O[14] = vmull_laneq_s16(s1, c1_hi, 6); // 13
+            O[15] = vmull_laneq_s16(s1, c1_hi, 7); //  4
+        } else {
+            const int32x4_t z = vdupq_n_s32(0);
+            for (int j = 0; j < 16; j++) {
+                O[j] = z;
+            }
+        }
 
-        const int16x4_t s3 = vld1_s16(src + 3 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s3), 0) != 0)
-        {
+        if ((row_mask & (1u << 3)) != 0) {
+            const int16x4_t s3 = vld1_s16(src + 3 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s3, c1_lo, 1);   //  90
             O[1] = vmlal_laneq_s16(O[1], s3, c1_lo, 4);   //  82
             O[2] = vmlal_laneq_s16(O[2], s3, c1_lo, 7);   //  67
@@ -1641,9 +1936,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s3, c1_hi, 6); // -13
         }
 
-        const int16x4_t s5 = vld1_s16(src + 5 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s5), 0) != 0)
-        {
+        if ((row_mask & (1u << 5)) != 0) {
+            const int16x4_t s5 = vld1_s16(src + 5 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s5, c1_lo, 2);   //  88
             O[1] = vmlal_laneq_s16(O[1], s5, c1_lo, 7);   //  67
             O[2] = vmlal_laneq_s16(O[2], s5, c1_hi, 4);   //  31
@@ -1662,9 +1956,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s5, c1_hi, 5); //  22
         }
 
-        const int16x4_t s7 = vld1_s16(src + 7 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s7), 0) != 0)
-        {
+        if ((row_mask & (1u << 7)) != 0) {
+            const int16x4_t s7 = vld1_s16(src + 7 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s7, c1_lo, 3);   //  85
             O[1] = vmlal_laneq_s16(O[1], s7, c1_hi, 2);   //  46
             O[2] = vmlsl_laneq_s16(O[2], s7, c1_hi, 6);   // -13
@@ -1683,9 +1976,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s7, c1_hi, 4); // -31
         }
 
-        const int16x4_t s9 = vld1_s16(src + 9 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s9), 0) != 0)
-        {
+        if ((row_mask & (1u << 9)) != 0) {
+            const int16x4_t s9 = vld1_s16(src + 9 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s9, c1_lo, 4);   //  82
             O[1] = vmlal_laneq_s16(O[1], s9, c1_hi, 5);   //  22
             O[2] = vmlsl_laneq_s16(O[2], s9, c1_hi, 1);   // -54
@@ -1704,9 +1996,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s9, c1_hi, 3); //  38
         }
 
-        const int16x4_t s11 = vld1_s16(src + 11 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s11), 0) != 0)
-        {
+        if ((row_mask & (1u << 11)) != 0) {
+            const int16x4_t s11 = vld1_s16(src + 11 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s11, c1_lo, 5);   //  78
             O[1] = vmlsl_laneq_s16(O[1], s11, c1_hi, 7);   //  -4
             O[2] = vmlsl_laneq_s16(O[2], s11, c1_lo, 4);   // -82
@@ -1725,9 +2016,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s11, c1_hi, 2); // -46
         }
 
-        const int16x4_t s13 = vld1_s16(src + 13 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s13), 0) != 0)
-        {
+        if ((row_mask & (1u << 13)) != 0) {
+            const int16x4_t s13 = vld1_s16(src + 13 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s13, c1_lo, 6);   //  73
             O[1] = vmlsl_laneq_s16(O[1], s13, c1_hi, 4);   // -31
             O[2] = vmlsl_laneq_s16(O[2], s13, c1_lo, 0);   // -90
@@ -1746,9 +2036,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s13, c1_hi, 1); //  54
         }
 
-        const int16x4_t s15 = vld1_s16(src + 15 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s15), 0) != 0)
-        {
+        if ((row_mask & (1u << 15)) != 0) {
+            const int16x4_t s15 = vld1_s16(src + 15 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s15, c1_lo, 7);   //  67
             O[1] = vmlsl_laneq_s16(O[1], s15, c1_hi, 1);   // -54
             O[2] = vmlsl_laneq_s16(O[2], s15, c1_lo, 5);   // -78
@@ -1767,9 +2056,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s15, c1_hi, 0); // -61
         }
 
-        const int16x4_t s17 = vld1_s16(src + 17 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s17), 0) != 0)
-        {
+        if ((row_mask & (1u << 17)) != 0) {
+            const int16x4_t s17 = vld1_s16(src + 17 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s17, c1_hi, 0);   //  61
             O[1] = vmlsl_laneq_s16(O[1], s17, c1_lo, 6);   // -73
             O[2] = vmlsl_laneq_s16(O[2], s17, c1_hi, 2);   // -46
@@ -1788,9 +2076,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s17, c1_lo, 7); //  67
         }
 
-        const int16x4_t s19 = vld1_s16(src + 19 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s19), 0) != 0)
-        {
+        if ((row_mask & (1u << 19)) != 0) {
+            const int16x4_t s19 = vld1_s16(src + 19 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s19, c1_hi, 1);   //  54
             O[1] = vmlsl_laneq_s16(O[1], s19, c1_lo, 3);   // -85
             O[2] = vmlsl_laneq_s16(O[2], s19, c1_hi, 7);   //  -4
@@ -1809,9 +2096,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s19, c1_lo, 6); // -73
         }
 
-        const int16x4_t s21 = vld1_s16(src + 21 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s21), 0) != 0)
-        {
+        if ((row_mask & (1u << 21)) != 0) {
+            const int16x4_t s21 = vld1_s16(src + 21 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s21, c1_hi, 2);   //  46
             O[1] = vmlsl_laneq_s16(O[1], s21, c1_lo, 0);   // -90
             O[2] = vmlal_laneq_s16(O[2], s21, c1_hi, 3);   //  38
@@ -1830,9 +2116,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s21, c1_lo, 5); //  78
         }
 
-        const int16x4_t s23 = vld1_s16(src + 23 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s23), 0) != 0)
-        {
+        if ((row_mask & (1u << 23)) != 0) {
+            const int16x4_t s23 = vld1_s16(src + 23 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s23, c1_hi, 3);   //  38
             O[1] = vmlsl_laneq_s16(O[1], s23, c1_lo, 2);   // -88
             O[2] = vmlal_laneq_s16(O[2], s23, c1_lo, 6);   //  73
@@ -1851,9 +2136,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s23, c1_lo, 4); // -82
         }
 
-        const int16x4_t s25 = vld1_s16(src + 25 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s25), 0) != 0)
-        {
+        if ((row_mask & (1u << 25)) != 0) {
+            const int16x4_t s25 = vld1_s16(src + 25 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s25, c1_hi, 4);   //  31
             O[1] = vmlsl_laneq_s16(O[1], s25, c1_lo, 5);   // -78
             O[2] = vmlal_laneq_s16(O[2], s25, c1_lo, 1);   //  90
@@ -1872,9 +2156,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s25, c1_lo, 3); //  85
         }
 
-        const int16x4_t s27 = vld1_s16(src + 27 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s27), 0) != 0)
-        {
+        if ((row_mask & (1u << 27)) != 0) {
+            const int16x4_t s27 = vld1_s16(src + 27 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s27, c1_hi, 5);   //  22
             O[1] = vmlsl_laneq_s16(O[1], s27, c1_hi, 0);   // -61
             O[2] = vmlal_laneq_s16(O[2], s27, c1_lo, 3);   //  85
@@ -1893,9 +2176,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s27, c1_lo, 2); // -88
         }
 
-        const int16x4_t s29 = vld1_s16(src + 29 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s29), 0) != 0)
-        {
+        if ((row_mask & (1u << 29)) != 0) {
+            const int16x4_t s29 = vld1_s16(src + 29 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s29, c1_hi, 6);   //  13
             O[1] = vmlsl_laneq_s16(O[1], s29, c1_hi, 3);   // -38
             O[2] = vmlal_laneq_s16(O[2], s29, c1_hi, 0);   //  61
@@ -1914,9 +2196,8 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlal_laneq_s16(O[15], s29, c1_lo, 1); //  90
         }
 
-        const int16x4_t s31 = vld1_s16(src + 31 * line + 4 * i);
-        if (vget_lane_u64(vreinterpret_u64_s16(s31), 0) != 0)
-        {
+        if ((row_mask & (1u << 31)) != 0) {
+            const int16x4_t s31 = vld1_s16(src + 31 * line + 4 * i);
             O[0] = vmlal_laneq_s16(O[0], s31, c1_hi, 7);   //   4
             O[1] = vmlsl_laneq_s16(O[1], s31, c1_hi, 6);   // -13
             O[2] = vmlal_laneq_s16(O[2], s31, c1_hi, 5);   //  22
@@ -1935,49 +2216,45 @@ static inline void partialButterflyInverse32_neon(const int16_t *src, int16_t *d
             O[15] = vmlsl_laneq_s16(O[15], s31, c1_lo, 0); // -90
         }
 
-        int16x4_t d_lo[16];
-        int16x4_t d_hi[16];
-        for (int j = 0; j < 16; j++)
-        {
-            int32x4_t t_lo = vaddq_s32(E[j], O[j]);
-            d_lo[j] = vqrshrn_n_s32(t_lo, shift);
-
-            int32x4_t t_hi = vsubq_s32(E[15 - j], O[15 - j]);
-            d_hi[j] = vqrshrn_n_s32(t_hi, shift);
+        int16x4_t d_lo[8];
+        int16x4_t d_hi[8];
+        for (int j = 0; j < 8; j++) {
+            d_lo[j] = vqrshrn_n_s32(vaddq_s32(E[j], O[j]), shift);
+            d_hi[j] = vqrshrn_n_s32(vsubq_s32(E[7 - j], O[7 - j]), shift);
         }
-
-        int16x8_t d0[4];
-        int16x8_t d1[4];
-        int16x8_t d2[4];
-        int16x8_t d3[4];
+        int16x8_t out0[4];
+        int16x8_t out3[4];
         transpose_4x8_s16(d_lo[0], d_lo[1], d_lo[2], d_lo[3], d_lo[4], d_lo[5], d_lo[6], d_lo[7],
-                          d0[0], d1[0], d2[0], d3[0]);
-        transpose_4x8_s16(d_lo[8], d_lo[9], d_lo[10], d_lo[11], d_lo[12], d_lo[13], d_lo[14], d_lo[15],
-                          d0[1], d1[1], d2[1], d3[1]);
+                          out0[0], out0[1], out0[2], out0[3]);
         transpose_4x8_s16(d_hi[0], d_hi[1], d_hi[2], d_hi[3], d_hi[4], d_hi[5], d_hi[6], d_hi[7],
-                          d0[2], d1[2], d2[2], d3[2]);
-        transpose_4x8_s16(d_hi[8], d_hi[9], d_hi[10], d_hi[11], d_hi[12], d_hi[13], d_hi[14], d_hi[15],
-                          d0[3], d1[3], d2[3], d3[3]);
-
-        vst1q_s16(dst + (4 * i + 0) * dstStride + 8 * 0, d0[0]);
-        vst1q_s16(dst + (4 * i + 0) * dstStride + 8 * 1, d0[1]);
-        vst1q_s16(dst + (4 * i + 0) * dstStride + 8 * 2, d0[2]);
-        vst1q_s16(dst + (4 * i + 0) * dstStride + 8 * 3, d0[3]);
-
-        vst1q_s16(dst + (4 * i + 1) * dstStride + 8 * 0, d1[0]);
-        vst1q_s16(dst + (4 * i + 1) * dstStride + 8 * 1, d1[1]);
-        vst1q_s16(dst + (4 * i + 1) * dstStride + 8 * 2, d1[2]);
-        vst1q_s16(dst + (4 * i + 1) * dstStride + 8 * 3, d1[3]);
-
-        vst1q_s16(dst + (4 * i + 2) * dstStride + 8 * 0, d2[0]);
-        vst1q_s16(dst + (4 * i + 2) * dstStride + 8 * 1, d2[1]);
-        vst1q_s16(dst + (4 * i + 2) * dstStride + 8 * 2, d2[2]);
-        vst1q_s16(dst + (4 * i + 2) * dstStride + 8 * 3, d2[3]);
-
-        vst1q_s16(dst + (4 * i + 3) * dstStride + 8 * 0, d3[0]);
-        vst1q_s16(dst + (4 * i + 3) * dstStride + 8 * 1, d3[1]);
-        vst1q_s16(dst + (4 * i + 3) * dstStride + 8 * 2, d3[2]);
-        vst1q_s16(dst + (4 * i + 3) * dstStride + 8 * 3, d3[3]);
+                          out3[0], out3[1], out3[2], out3[3]);
+        int16_t *drow = dst + 4 * i * dstStride;
+        vst1q_s16(drow + 0 * dstStride + 0, out0[0]);
+        vst1q_s16(drow + 0 * dstStride + 24, out3[0]);
+        vst1q_s16(drow + 1 * dstStride + 0, out0[1]);
+        vst1q_s16(drow + 1 * dstStride + 24, out3[1]);
+        vst1q_s16(drow + 2 * dstStride + 0, out0[2]);
+        vst1q_s16(drow + 2 * dstStride + 24, out3[2]);
+        vst1q_s16(drow + 3 * dstStride + 0, out0[3]);
+        vst1q_s16(drow + 3 * dstStride + 24, out3[3]);
+        for (int j = 0; j < 8; j++) {
+            d_lo[j] = vqrshrn_n_s32(vaddq_s32(E[8 + j], O[8 + j]), shift);
+            d_hi[j] = vqrshrn_n_s32(vsubq_s32(E[15 - j], O[15 - j]), shift);
+        }
+        int16x8_t out1[4];
+        int16x8_t out2[4];
+        transpose_4x8_s16(d_lo[0], d_lo[1], d_lo[2], d_lo[3], d_lo[4], d_lo[5], d_lo[6], d_lo[7],
+                          out1[0], out1[1], out1[2], out1[3]);
+        transpose_4x8_s16(d_hi[0], d_hi[1], d_hi[2], d_hi[3], d_hi[4], d_hi[5], d_hi[6], d_hi[7],
+                          out2[0], out2[1], out2[2], out2[3]);
+        vst1q_s16(drow + 0 * dstStride + 8, out1[0]);
+        vst1q_s16(drow + 0 * dstStride + 16, out2[0]);
+        vst1q_s16(drow + 1 * dstStride + 8, out1[1]);
+        vst1q_s16(drow + 1 * dstStride + 16, out2[1]);
+        vst1q_s16(drow + 2 * dstStride + 8, out1[2]);
+        vst1q_s16(drow + 2 * dstStride + 16, out2[2]);
+        vst1q_s16(drow + 3 * dstStride + 8, out1[3]);
+        vst1q_s16(drow + 3 * dstStride + 16, out2[3]);
     }
 }
 
@@ -2026,15 +2303,9 @@ void dct8_neon(const int16_t *src, int16_t *dst, intptr_t srcStride)
     const int shift_pass2 = 9;
 
     ALIGN_VAR_32(int16_t, coef[8 * 8]);
-    ALIGN_VAR_32(int16_t, block[8 * 8]);
 
-    for (int i = 0; i < 8; i++)
-    {
-        memcpy(&block[i * 8], &src[i * srcStride], 8 * sizeof(int16_t));
-    }
-
-    partialButterfly8_neon<shift_pass1>(block, coef);
-    partialButterfly8_neon<shift_pass2>(coef, dst);
+    partialButterfly8_neon<shift_pass1>(src, coef, srcStride);
+    partialButterfly8_neon<shift_pass2>(coef, dst, 8);
 }
 
 void dct16_neon(const int16_t *src, int16_t *dst, intptr_t srcStride)
@@ -2087,9 +2358,13 @@ void idct8_neon(const int16_t *src, int16_t *dst, intptr_t dstStride)
     const int shift_pass2 = 12 - (X265_DEPTH - 8);
 
     ALIGN_VAR_32(int16_t, coef[8 * 8]);
-
-    partialButterflyInverse8_neon<shift_pass1>(src, coef, 8);
-    partialButterflyInverse8_neon<shift_pass2>(coef, dst, dstStride);
+    if (!high_cols_nonzero_8(src)) {
+        partialButterflyInverse8_lowonly_neon<shift_pass1>(src, coef);
+        partialButterflyInverse8_rows03_neon<shift_pass2>(coef, dst, dstStride);
+    } else {
+        partialButterflyInverse8_neon<shift_pass1>(src, coef, 8);
+        partialButterflyInverse8_neon<shift_pass2>(coef, dst, dstStride);
+    }
 }
 
 void idct16_neon(const int16_t *src, int16_t *dst, intptr_t dstStride)
@@ -2098,9 +2373,10 @@ void idct16_neon(const int16_t *src, int16_t *dst, intptr_t dstStride)
     const int shift_pass2 = 12 - (X265_DEPTH - 8);
 
     ALIGN_VAR_32(int16_t, coef[16 * 16]);
+    const uint32_t group_mask = scan_group_mask_16(src);
 
-    partialButterflyInverse16_neon<shift_pass1>(src, coef, 16);
-    partialButterflyInverse16_neon<shift_pass2>(coef, dst, dstStride);
+    partialButterflyInverse16_neon<shift_pass1>(src, coef, 16, group_mask);
+    partialButterflyInverse16_neon<shift_pass2>(coef, dst, dstStride, 0xFu);
 }
 
 void idct32_neon(const int16_t *src, int16_t *dst, intptr_t dstStride)
@@ -2109,9 +2385,21 @@ void idct32_neon(const int16_t *src, int16_t *dst, intptr_t dstStride)
     const int shift_pass2 = 12 - (X265_DEPTH - 8);
 
     ALIGN_VAR_32(int16_t, coef[32 * 32]);
-
-    partialButterflyInverse32_neon<shift_pass1>(src, coef, 32);
-    partialButterflyInverse32_neon<shift_pass2>(coef, dst, dstStride);
+    uint32_t row_mask = 0;
+    uint32_t col_mask = 0;
+    scan_masks_32(src, row_mask, col_mask);
+    if (row_mask == 0) {
+        fill_zero_32(dst, dstStride);
+        return;
+    }
+    uint32_t group_mask = 0;
+    for (int g = 0; g < 8; g++) {
+        if ((col_mask & (0xFu << (4 * g))) != 0) {
+            group_mask |= 1u << g;
+        }
+    }
+    partialButterflyInverse32_neon<shift_pass1>(src, coef, 32, row_mask, group_mask);
+    partialButterflyInverse32_neon<shift_pass2>(coef, dst, dstStride, col_mask, 0xFFu);
 }
 
 uint32_t findPosFirstLast_neon(const int16_t *coeff, const intptr_t trSize,
