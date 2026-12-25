@@ -2179,6 +2179,63 @@ void transpose_neon<64>(pixel *dst, const pixel *src, intptr_t stride)
 
 };
 
+#if !HIGH_BIT_DEPTH
+/* 4-output 2x downscale with rounding vertical then horizontal average, matching FILTER macro */
+static void frame_init_lowres_core_neon(const pixel *src0, pixel *dst0, pixel *dsth, pixel *dstv,
+                                        pixel *dstc, intptr_t srcStride, intptr_t dstStride,
+                                        int width, int height)
+{
+    for (int y = 0; y < height; y++)
+    {
+        const pixel *src1 = src0 + srcStride;
+        const pixel *src2 = src1 + srcStride;
+        int x = 0;
+
+        for (; x + 16 <= width; x += 16)
+        {
+            const pixel *p0 = src0 + 2 * x;
+            const pixel *p1 = src1 + 2 * x;
+            const pixel *p2 = src2 + 2 * x;
+            const uint8x16_t s1a = vld1q_u8(p1);
+            const uint8x16_t s1b = vld1q_u8(p1 + 16);
+            const uint8x16_t s1c = vld1q_u8(p1 + 1);
+            const uint8x16_t s1d = vld1q_u8(p1 + 17);
+            const uint8x16_t va0 = vrhaddq_u8(vld1q_u8(p0), s1a);
+            const uint8x16_t va1 = vrhaddq_u8(vld1q_u8(p0 + 16), s1b);
+            const uint8x16_t va2 = vrhaddq_u8(vld1q_u8(p0 + 1), s1c);
+            const uint8x16_t va3 = vrhaddq_u8(vld1q_u8(p0 + 17), s1d);
+            const uint8x16_t vb0 = vrhaddq_u8(s1a, vld1q_u8(p2));
+            const uint8x16_t vb1 = vrhaddq_u8(s1b, vld1q_u8(p2 + 16));
+            const uint8x16_t vb2 = vrhaddq_u8(s1c, vld1q_u8(p2 + 1));
+            const uint8x16_t vb3 = vrhaddq_u8(s1d, vld1q_u8(p2 + 17));
+
+            vst1q_u8(dst0 + x, vrhaddq_u8(vuzp1q_u8(va0, va1), vuzp2q_u8(va0, va1)));
+            vst1q_u8(dsth + x, vrhaddq_u8(vuzp1q_u8(va2, va3), vuzp2q_u8(va2, va3)));
+            vst1q_u8(dstv + x, vrhaddq_u8(vuzp1q_u8(vb0, vb1), vuzp2q_u8(vb0, vb1)));
+            vst1q_u8(dstc + x, vrhaddq_u8(vuzp1q_u8(vb2, vb3), vuzp2q_u8(vb2, vb3)));
+        }
+
+        for (; x < width; x++)
+        {
+            dst0[x] = (pixel)((((src0[2 * x] + src1[2 * x] + 1) >> 1) +
+                               ((src0[2 * x + 1] + src1[2 * x + 1] + 1) >> 1) + 1) >> 1);
+            dsth[x] = (pixel)((((src0[2 * x + 1] + src1[2 * x + 1] + 1) >> 1) +
+                               ((src0[2 * x + 2] + src1[2 * x + 2] + 1) >> 1) + 1) >> 1);
+            dstv[x] = (pixel)((((src1[2 * x] + src2[2 * x] + 1) >> 1) +
+                               ((src1[2 * x + 1] + src2[2 * x + 1] + 1) >> 1) + 1) >> 1);
+            dstc[x] = (pixel)((((src1[2 * x + 1] + src2[2 * x + 1] + 1) >> 1) +
+                               ((src1[2 * x + 2] + src2[2 * x + 2] + 1) >> 1) + 1) >> 1);
+        }
+
+        src0 += srcStride * 2;
+        dst0 += dstStride;
+        dsth += dstStride;
+        dstv += dstStride;
+        dstc += dstStride;
+    }
+}
+#endif
+
 
 
 
@@ -2520,6 +2577,11 @@ void setupPixelPrimitives_neon(EncoderPrimitives &p)
     p.weight_pp = weight_pp_neon;
 
     p.planecopy_cp = planecopy_cp_neon;
+
+#if !HIGH_BIT_DEPTH
+    p.frameInitLowres = frame_init_lowres_core_neon;
+    p.frameInitLowerRes = frame_init_lowres_core_neon;
+#endif
 }
 
 
